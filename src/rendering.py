@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 import pypdn
 
 if TYPE_CHECKING:
@@ -62,38 +62,40 @@ def _image_to_world(x: float, y: float, width: int, height: int,
     )
 
 
-def _sample_color(pixels: np.ndarray, x: float, y: float) -> tuple[int, int, int] | None:
-    """Return the opaque region fill at an image point, if one is present."""
+def _region_components(pixels: np.ndarray,
+                       minimum_area: int = 25) -> list[tuple[np.ndarray, tuple[float, float]]]:
+    """Find connected opaque region fills, leaving transparent border gaps alone."""
+    candidate = pixels[:, :, 3] > 0
+    components = []
+    component_image = Image.fromarray(candidate.astype(np.uint8) * 255, mode="L").copy()
+    processed = np.zeros(candidate.shape, dtype=bool)
+    while True:
+        remaining = np.asarray(component_image) == 255
+        if not np.any(remaining):
+            break
+        row, column = np.unravel_index(int(np.argmax(remaining)), remaining.shape)
+        ImageDraw.floodfill(component_image, (column, row), 128)
+        component = (np.asarray(component_image) == 128) & ~processed
+        processed |= component
+        if int(component.sum()) < minimum_area:
+            continue
+        points = np.argwhere(component)
+        center_row, center_column = points.mean(axis=0)
+        components.append((component, (float(center_column), float(center_row))))
+    components.sort(key=lambda item: (item[1][1], item[1][0]))
+    return components
+
+
+def _connected_fill(pixels: np.ndarray, x: float, y: float) -> np.ndarray | None:
+    """Return only the contiguous nontransparent region fill at an image point."""
     column = min(max(round(x), 0), pixels.shape[1] - 1)
     row = min(max(round(y), 0), pixels.shape[0] - 1)
     if pixels[row, column, 3] == 0:
         return None
-    return tuple(int(channel) for channel in pixels[row, column, :3])  # type: ignore
 
-
-def _border_barrier(pixels: np.ndarray) -> np.ndarray:
-    """Detect and thicken dark map borders so fills cannot leak through gaps."""
-    visible = pixels[:, :, 3] > 0
-    dark_lines = (np.max(pixels[:, :, :3], axis=2) < 85) & visible
-    line_image = Image.fromarray(dark_lines.astype(np.uint8) * 255, mode="L").copy()
-    # A 7 px barrier bridges small antialiasing and hand-drawn line gaps.
-    return np.asarray(line_image.filter(ImageFilter.MaxFilter(7))) > 0
-
-
-def _connected_fill(pixels: np.ndarray, x: float, y: float,
-                    border_mask: np.ndarray | None = None) -> np.ndarray | None:
-    """Return only the contiguous opaque fill containing an image point."""
-    color = _sample_color(pixels, x, y)
-    if color is None:
-        return None
-
-    matches = np.all(pixels[:, :, :3] == color, axis=2) & (pixels[:, :, 3] > 0)
-    if border_mask is not None:
-        matches &= ~border_mask
+    matches = pixels[:, :, 3] > 0
     # Pillow cannot mutate the read-only buffer created directly by fromarray.
     fill_image = Image.fromarray(matches.astype(np.uint8) * 255, mode="L").copy()
-    column = min(max(round(x), 0), pixels.shape[1] - 1)
-    row = min(max(round(y), 0), pixels.shape[0] - 1)
     ImageDraw.floodfill(fill_image, (column, row), 128)
     return np.asarray(fill_image) == 128
 
@@ -127,6 +129,7 @@ class MapRenderSession:
     """PDN-backed map data and live PNG updates for the Kivy map editor."""
 
     def __init__(self, world: World, world_size: tuple[float, float],
+                 auto_create_regions: bool = False,
                  output_path: str | Path | None = None) -> None:
         self.world = world
         self.world_size = world_size
@@ -141,19 +144,27 @@ class MapRenderSession:
         if channels != 4:
             raise ValueError("Expected the Regions layer to contain an RGBA image.")
 
-        self.base_pixels = self.document.flatten(asByte=True)
-        self.border_mask = _border_barrier(self.base_pixels)  # type: ignore
         self.output_path = Path(output_path) if output_path else source_path.with_name(
             f"{source_path.stem}-rendered.png"
         )
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.region_masks: dict[str, np.ndarray] = {}
-        for name, region in world.regions.items():
-            x, y = _world_to_image(region.pos, self.width, self.height, world_size)
-            mask = _connected_fill(self.base_pixels, x, y, self.border_mask)  # type: ignore
-            if mask is not None:
+        if auto_create_regions and not world.regions:
+            components = _region_components(self.original_region_pixels)
+            for index, (mask, (image_x, image_y)) in enumerate(components, start=1):
+                name = f"Region {index}"
+                position = _image_to_world(
+                    image_x, image_y, self.width, self.height, world_size
+                )
+                world.add_region(name, position)
                 self.region_masks[name] = mask
+        else:
+            for name, region in world.regions.items():
+                x, y = _world_to_image(region.pos, self.width, self.height, world_size)
+                mask = _connected_fill(self.original_region_pixels, x, y)
+                if mask is not None:
+                    self.region_masks[name] = mask
         self.pixels = self._render()
         self._save()
 
@@ -183,9 +194,7 @@ class MapRenderSession:
         if old_mask is not None and old_mask[row, column]:
             return False
 
-        new_mask = _connected_fill(
-            self.base_pixels, image_x, image_y, self.border_mask  # type: ignore
-        )
+        new_mask = _connected_fill(self.original_region_pixels, image_x, image_y)
         if new_mask is None:
             if old_mask is None:
                 return False

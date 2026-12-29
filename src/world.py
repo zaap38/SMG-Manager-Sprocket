@@ -69,6 +69,47 @@ class World:
             self.regions[r1].neighbors.append(r2)
             self.regions[r2].neighbors.append(r1)
 
-    def render(self):
-        return MapRenderSession(self, DIMW)
+    def remove_border(self, r1: str, r2: str) -> None:
+        border = next(
+            (edge for edge in self.borders if set(edge) == {r1, r2}), None
+        )
+        if border is None:
+            return
+        self.borders.remove(border)
+        if r2 in self.regions[r1].neighbors:
+            self.regions[r1].neighbors.remove(r2)
+        if r1 in self.regions[r2].neighbors:
+            self.regions[r2].neighbors.remove(r1)
+
+    def rename_region(self, old_name: str, new_name: str) -> None:
+        new_name = new_name.strip()
+        if old_name not in self.regions:
+            raise ValueError(f"Unknown region: {old_name}")
+        if not new_name:
+            raise ValueError("Region name cannot be empty.")
+        if new_name != old_name and new_name in self.regions:
+            raise ValueError(f"Region '{new_name}' already exists.")
+        if new_name == old_name:
+            return
+
+        region = self.regions.pop(old_name)
+        region.name = new_name
+        region.neighbors = [
+            new_name if neighbor == old_name else neighbor
+            for neighbor in region.neighbors
+        ]
+        self.regions[new_name] = region
+        for other in self.regions.values():
+            other.neighbors = [
+                new_name if neighbor == old_name else neighbor
+                for neighbor in other.neighbors
+            ]
+        self.borders = [
+            (new_name if first == old_name else first,
+             new_name if second == old_name else second)
+            for first, second in self.borders
+        ]
+
+    def render(self, auto_create_regions: bool = False):
+        return MapRenderSession(self, DIMW, auto_create_regions=auto_create_regions)
     

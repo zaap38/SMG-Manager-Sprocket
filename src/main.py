@@ -18,6 +18,7 @@ from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.screenmanager import Screen, ScreenManager
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
@@ -25,18 +26,23 @@ from game import Game
 from rendering import _flashy_color
 
 
-PROJECTS_ROOT = Path(__file__).resolve().parents[1] / "misc" / "projects"
+PROJECTS_ROOT = Path(__file__).resolve().parents[1] / "projects"
 
 
 def create_game_from_input(name: str, pdn_map_path: Path) -> Game:
-    """Project creation hook. Implement this to initialize and return a Game."""
-    raise NotImplementedError(
-        "Implement create_game_from_input(name, pdn_map_path) to initialize a project."
-    )
+    """Load a project Game from the JSON next to its selected PDN map."""
+    project_file = pdn_map_path.parent / f"{name}.json"
+    if not project_file.is_file():
+        raise FileNotFoundError(f"Project metadata not found: {project_file}")
+
+    game = Game(str(project_file))
+    if not json.loads(project_file.read_text(encoding="utf-8")).get("pickle_url"):
+        game.save()
+    return game
 
 
 def create_project_files(name: str, selected_map: Path) -> tuple[Path, Path]:
-    """Create misc/projects/<name>/<name>.json and copy the selected PDN map."""
+    """Create projects/<name>/<name>.json and copy the selected PDN map."""
     name = name.strip()
     invalid_chars = '<>:"/\\|?*'
     if not name or name in {".", ".."} or any(char in name for char in invalid_chars):
@@ -61,6 +67,7 @@ def create_project_files(name: str, selected_map: Path) -> tuple[Path, Path]:
             ) + "\n",
             encoding="utf-8",
         )
+        (project_dir / "history").mkdir()
     except Exception:
         shutil.rmtree(project_dir)
         raise
@@ -70,10 +77,11 @@ def create_project_files(name: str, selected_map: Path) -> tuple[Path, Path]:
 class MapEditorWidget(Widget):
     """Kivy canvas showing the PNG and draggable region graph nodes."""
 
-    def __init__(self, session, status_label: Label, **kwargs):
+    def __init__(self, session, status_label: Label, on_select=None, **kwargs):
         super().__init__(**kwargs)
         self.session = session
         self.status_label = status_label
+        self.on_select = on_select
         self.dragged_region: str | None = None
         self.region_names = list(session.world.regions)
         self.texture = Texture.create(
@@ -183,6 +191,8 @@ class MapEditorWidget(Widget):
         if nearest is None:
             return super().on_touch_down(touch)
         self.dragged_region = nearest
+        if self.on_select is not None:
+            self.on_select(nearest)
         touch.grab(self)
         return True
 
@@ -275,7 +285,7 @@ class NewProjectScreen(Screen):
         except Exception as error:
             self.app.message(f"Could not create project: {error}")
             return
-        self.app.open_game(game)
+        self.app.open_game(game, create_map=True)
 
 
 class ManageProjectsScreen(Screen):
@@ -356,23 +366,133 @@ class ManageProjectsScreen(Screen):
         popup.open()
 
 
-class GameScreen(Screen):
-    def __init__(self, app, game: Game, **kwargs):
+class MapEditorScreen(Screen):
+    def __init__(self, app, game: Game, auto_create_regions: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.app = app
-        session = game.world.render()
-        layout = BoxLayout(orientation="vertical", padding=8, spacing=6)
-        status = Label(
-            text=f"{session.status} | Drag nodes to align them with regions",
-            size_hint_y=None,
-            height=32,
+        self.game = game
+        self.session = game.world.render(auto_create_regions=auto_create_regions)
+        if auto_create_regions:
+            game.save()
+        self.selected_region: str | None = None
+
+        layout = BoxLayout(orientation="horizontal", padding=8, spacing=8)
+        side_panel = BoxLayout(
+            orientation="vertical", size_hint_x=None, width=270, spacing=8
         )
-        layout.add_widget(status)
-        layout.add_widget(MapEditorWidget(session, status))
+        heading = "Map creation" if auto_create_regions else "Map editor"
+        side_panel.add_widget(Label(text=heading, font_size=22, size_hint_y=None, height=42))
+        self.status = Label(
+            text=self.session.status,
+            size_hint_y=None,
+            height=54,
+        )
+        side_panel.add_widget(self.status)
+        side_panel.add_widget(Label(text="Selected region", size_hint_y=None, height=28))
+        self.region_name = TextInput(
+            hint_text="Select a node", multiline=False, size_hint_y=None, height=40
+        )
+        side_panel.add_widget(self.region_name)
+        rename = Button(text="Rename region", size_hint_y=None, height=42)
+        rename.bind(on_release=self._rename_region)
+        side_panel.add_widget(rename)
+
+        side_panel.add_widget(Label(text="Graph edge", size_hint_y=None, height=28))
+        self.edge_first = Spinner(text="First region", size_hint_y=None, height=40)
+        self.edge_second = Spinner(text="Second region", size_hint_y=None, height=40)
+        side_panel.add_widget(self.edge_first)
+        side_panel.add_widget(self.edge_second)
+        add_edge = Button(text="Add edge", size_hint_y=None, height=42)
+        add_edge.bind(on_release=self._add_edge)
+        side_panel.add_widget(add_edge)
+        self.edge_rows = BoxLayout(orientation="vertical", spacing=4, size_hint_y=None)
+        self.edge_rows.bind(minimum_height=self.edge_rows.setter("height"))
+        edge_scroll = ScrollView()
+        edge_scroll.add_widget(self.edge_rows)
+        side_panel.add_widget(edge_scroll)
+
+        save = Button(text="Save project", size_hint_y=None, height=44)
+        save.bind(on_release=self._save_project)
+        side_panel.add_widget(save)
         back = Button(text="Project menu", size_hint_y=None, height=42)
         back.bind(on_release=lambda *_: self.app.show("home"))
-        layout.add_widget(back)
+        side_panel.add_widget(back)
+
+        self.map_widget = MapEditorWidget(
+            self.session, self.status, on_select=self._select_region
+        )
+        layout.add_widget(self.map_widget)
+        layout.add_widget(side_panel)
         self.add_widget(layout)
+        self._refresh_edge_controls()
+
+    def _select_region(self, name: str):
+        self.selected_region = name
+        self.region_name.text = name
+        self.status.text = f"Selected: {name} | {self.session.status}"
+
+    def _rename_region(self, *_args):
+        if self.selected_region is None:
+            self.app.message("Select a region node first.")
+            return
+        new_name = self.region_name.text.strip()
+        try:
+            self.game.world.rename_region(self.selected_region, new_name)
+        except ValueError as error:
+            self.app.message(str(error))
+            return
+        old_name = self.selected_region
+        if old_name in self.session.region_masks:
+            self.session.region_masks[new_name] = self.session.region_masks.pop(old_name)
+        self.selected_region = new_name
+        self._refresh_edge_controls()
+        self.map_widget._redraw()
+        self.status.text = f"Renamed to {new_name} | {self.session.status}"
+
+    def _refresh_edge_controls(self):
+        names = tuple(self.game.world.regions)
+        self.edge_first.values = names
+        self.edge_second.values = names
+        if names:
+            if self.edge_first.text not in names:
+                self.edge_first.text = names[0]
+            if self.edge_second.text not in names:
+                self.edge_second.text = names[min(1, len(names) - 1)]
+        self.edge_rows.clear_widgets()
+        for first, second in self.game.world.borders:
+            row = BoxLayout(size_hint_y=None, height=36, spacing=4)
+            row.add_widget(Label(text=f"{first} — {second}"))
+            remove = Button(text="Remove", size_hint_x=None, width=70)
+            remove.bind(
+                on_release=lambda _button, a=first, b=second: self._remove_edge(a, b)
+            )
+            row.add_widget(remove)
+            self.edge_rows.add_widget(row)
+
+    def _add_edge(self, *_args):
+        first, second = self.edge_first.text, self.edge_second.text
+        if first not in self.game.world.regions or second not in self.game.world.regions:
+            self.app.message("Choose two regions for the edge.")
+            return
+        if first == second:
+            self.app.message("An edge must connect two different regions.")
+            return
+        self.game.world.add_border(first, second)
+        self._refresh_edge_controls()
+        self.map_widget._redraw()
+
+    def _remove_edge(self, first: str, second: str):
+        self.game.world.remove_border(first, second)
+        self._refresh_edge_controls()
+        self.map_widget._redraw()
+
+    def _save_project(self, *_args):
+        try:
+            self.game.save()
+        except Exception as error:
+            self.app.message(f"Could not save project: {error}")
+            return
+        self.status.text = f"Saved | {self.session.status}"
 
 
 class SMGManagerApp(App):
@@ -407,10 +527,12 @@ class SMGManagerApp(App):
             return
         shutil.rmtree(target)
 
-    def open_game(self, game: Game):
+    def open_game(self, game: Game, create_map: bool = False):
         if "game" in self.screens.screen_names:
             self.screens.remove_widget(self.screens.get_screen("game"))
-        self.screens.add_widget(GameScreen(self, game, name="game"))
+        self.screens.add_widget(
+            MapEditorScreen(self, game, auto_create_regions=create_map, name="game")
+        )
         self.show("game")
 
     def message(self, message: str):

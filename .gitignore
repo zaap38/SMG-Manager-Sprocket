@@ -224,4 +224,5 @@ __marimo__/
 
 # Development resources and testing
 misc/
+projects/
 .vscode/
