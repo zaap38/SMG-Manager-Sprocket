@@ -1,7 +1,7 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
 from team import Team
-from rendering import render_world
+from rendering import MapRenderSession
 
 if TYPE_CHECKING:
     from game import Game
@@ -70,5 +70,5 @@ class World:
             self.regions[r2].neighbors.append(r1)
 
     def render(self):
-        return render_world(self, DIMW)
+        return MapRenderSession(self, DIMW)
     

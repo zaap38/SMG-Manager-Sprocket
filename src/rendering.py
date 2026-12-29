@@ -6,11 +6,8 @@ import colorsys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import matplotlib.pyplot as plt
-import networkx as nx
 import numpy as np
-from matplotlib.collections import LineCollection
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 import pypdn
 
 if TYPE_CHECKING:
@@ -44,13 +41,6 @@ def _region_layer(document):
     raise ValueError("The Paint.NET document has no layer named 'Regions'.")
 
 
-def _borders_layer(document):
-    for layer in document.layers:
-        if layer.name.casefold() == "borders":
-            return layer
-    return None
-
-
 def _world_to_image(pos: tuple[float, float], width: int, height: int,
                     world_size: tuple[float, float]) -> tuple[float, float]:
     """Convert bottom-left-origin world coordinates to image x/y coordinates."""
@@ -81,16 +71,25 @@ def _sample_color(pixels: np.ndarray, x: float, y: float) -> tuple[int, int, int
     return tuple(int(channel) for channel in pixels[row, column, :3])  # type: ignore
 
 
+def _border_barrier(pixels: np.ndarray) -> np.ndarray:
+    """Detect and thicken dark map borders so fills cannot leak through gaps."""
+    visible = pixels[:, :, 3] > 0
+    dark_lines = (np.max(pixels[:, :, :3], axis=2) < 85) & visible
+    line_image = Image.fromarray(dark_lines.astype(np.uint8) * 255, mode="L").copy()
+    # A 7 px barrier bridges small antialiasing and hand-drawn line gaps.
+    return np.asarray(line_image.filter(ImageFilter.MaxFilter(7))) > 0
+
+
 def _connected_fill(pixels: np.ndarray, x: float, y: float,
-                    border_pixels: np.ndarray | None = None) -> np.ndarray | None:
+                    border_mask: np.ndarray | None = None) -> np.ndarray | None:
     """Return only the contiguous opaque fill containing an image point."""
     color = _sample_color(pixels, x, y)
     if color is None:
         return None
 
     matches = np.all(pixels[:, :, :3] == color, axis=2) & (pixels[:, :, 3] > 0)
-    if border_pixels is not None:
-        matches &= border_pixels[:, :, 3] == 0
+    if border_mask is not None:
+        matches &= ~border_mask
     # Pillow cannot mutate the read-only buffer created directly by fromarray.
     fill_image = Image.fromarray(matches.astype(np.uint8) * 255, mode="L").copy()
     column = min(max(round(x), 0), pixels.shape[1] - 1)
@@ -108,10 +107,9 @@ def _flashy_color(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
 
 
 def _recolor_and_flatten(world, document, original_region_pixels,
-                         region_masks: dict[str, np.ndarray]):
+                         region_masks: dict[str, np.ndarray]) -> np.ndarray:
     """Flatten the map, then paint each detected region directly into the PNG."""
-    region_pixels = _region_layer(document).image
-    region_pixels[:] = original_region_pixels
+    _region_layer(document).image[:] = original_region_pixels
     flattened = document.flatten(asByte=True)
     team_colors = {team.name: team.color for team in world.parent.teams.values()}
 
@@ -122,165 +120,79 @@ def _recolor_and_flatten(world, document, original_region_pixels,
         )
         flattened[mask, :3] = owner_color
         flattened[mask, 3] = 255
-
     return flattened
 
 
-def render_world(world: World, world_size: tuple[float, float],
-                 output_path: str | Path | None = None) -> Path:
-    """Display a draggable graph over the map and live-save its recolored PNG."""
-    source_path = find_map_file(world.parent.root)
-    document = pypdn.read(str(source_path))
-    region_layer = _region_layer(document)
-    # Make the mask layer contribute to the preview even if it was hidden in PDN.
-    region_layer.visible = True
-    region_layer.opacity = 255
-    region_layer.blendMode = pypdn.BlendType.Normal
-    original_region_pixels = np.array(region_layer.image, copy=True)
-    height, width, channels = original_region_pixels.shape
-    if channels != 4:
-        raise ValueError("Expected the Regions layer to contain an RGBA image.")
-    border_layer = _borders_layer(document)
-    border_pixels = None if border_layer is None else np.array(border_layer.image, copy=True)
-    if output_path is None:
-        output_path = source_path.with_name(f"{source_path.stem}-rendered.png")
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+class MapRenderSession:
+    """PDN-backed map data and live PNG updates for the Kivy map editor."""
 
-    # Keep colors for correctly placed initial nodes. Nodes over transparency can
-    # be moved onto their region interactively to select its fill color.
-    region_masks: dict[str, np.ndarray] = {}
-    for name, region in world.regions.items():
-        px, py = _world_to_image(region.pos, width, height, world_size)
-        mask = _connected_fill(original_region_pixels, px, py, border_pixels)
-        if mask is not None:
-            region_masks[name] = mask
+    def __init__(self, world: World, world_size: tuple[float, float],
+                 output_path: str | Path | None = None) -> None:
+        self.world = world
+        self.world_size = world_size
+        source_path = find_map_file(world.parent.root)
+        self.document = pypdn.read(str(source_path))
+        self.region_layer = _region_layer(self.document)
+        self.region_layer.visible = True
+        self.region_layer.opacity = 255
+        self.region_layer.blendMode = pypdn.BlendType.Normal
+        self.original_region_pixels = np.array(self.region_layer.image, copy=True)
+        self.height, self.width, channels = self.original_region_pixels.shape
+        if channels != 4:
+            raise ValueError("Expected the Regions layer to contain an RGBA image.")
 
-    flattened = _recolor_and_flatten(
-        world, document, original_region_pixels, region_masks
-    )
-    Image.fromarray(flattened, mode="RGBA").save(output_path, format="PNG")  # type: ignore
-
-    graph = nx.Graph()
-    graph.add_nodes_from(world.regions)
-    graph.add_edges_from(world.borders)
-    positions = {
-        name: _world_to_image(region.pos, width, height, world_size)
-        for name, region in world.regions.items()
-    }
-
-    fig, ax = plt.subplots()
-    image = ax.imshow(flattened, origin="upper")  # type: ignore
-    edge_artist = nx.draw_networkx_edges(
-        graph, positions, ax=ax, edge_color="white", width=2, alpha=0.9
-    )
-    if not isinstance(edge_artist, LineCollection):
-        # An empty edge list can produce no collection.
-        edge_artist = None
-
-    owner_colors = {team.name: team.color for team in world.parent.teams.values()}
-    node_colors = [
-        tuple(channel / 255 for channel in _flashy_color(
-            owner_colors.get(region.owner, DEFAULT_REGION_COLOR)
-        ))
-        for region in world.regions.values()
-    ]
-    node_artist = ax.scatter(
-        [positions[name][0] for name in world.regions],
-        [positions[name][1] for name in world.regions],
-        s=180,
-        c=node_colors,
-        edgecolors="black",
-        linewidths=1.5,
-        zorder=3,
-    )
-    labels = {
-        name: ax.text(x + 8, y - 8, name, color="white", weight="bold", zorder=4)
-        for name, (x, y) in positions.items()
-    }
-
-    ax.set_xlim(-0.5, width - 0.5)
-    ax.set_ylim(height - 0.5, -0.5)
-    ax.set_aspect("equal", adjustable="box")
-    ax.set_title(
-        f"Matched regions: {len(region_masks)}/{len(world.regions)}; "
-        "drag nodes to adjust, then close the window"
-    )
-    ax.axis("off")
-
-    dragged_node: str | None = None
-
-    def update_edges() -> None:
-        if edge_artist is not None:
-            edge_artist.set_segments([
-                [positions[first], positions[second]]
-                for first, second in graph.edges
-            ])
-
-    def save_preview() -> None:
-        nonlocal flattened
-        flattened = _recolor_and_flatten(
-            world, document, original_region_pixels, region_masks
+        self.base_pixels = self.document.flatten(asByte=True)
+        self.border_mask = _border_barrier(self.base_pixels)  # type: ignore
+        self.output_path = Path(output_path) if output_path else source_path.with_name(
+            f"{source_path.stem}-rendered.png"
         )
-        Image.fromarray(flattened, mode="RGBA").save(output_path, format="PNG")  # type: ignore
-        image.set_data(flattened)
-        fig.canvas.draw_idle()
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def on_press(event) -> None:
-        nonlocal dragged_node
-        if event.inaxes is not ax or event.xdata is None or event.ydata is None:
-            return
-        offsets = node_artist.get_offsets()
-        distances = np.hypot(offsets[:, 0] - event.xdata, offsets[:, 1] - event.ydata)  # type: ignore
-        nearest = int(np.argmin(distances)) if len(distances) else -1
-        if nearest >= 0 and distances[nearest] <= max(width, height) * 0.02:
-            dragged_node = list(world.regions)[nearest]
+        self.region_masks: dict[str, np.ndarray] = {}
+        for name, region in world.regions.items():
+            x, y = _world_to_image(region.pos, self.width, self.height, world_size)
+            mask = _connected_fill(self.base_pixels, x, y, self.border_mask)  # type: ignore
+            if mask is not None:
+                self.region_masks[name] = mask
+        self.pixels = self._render()
+        self._save()
 
-    def on_motion(event) -> None:
-        if dragged_node is None or event.inaxes is not ax:
-            return
-        if event.xdata is None or event.ydata is None:
-            return
-
-        x = min(max(event.xdata, 0), width - 1)
-        y = min(max(event.ydata, 0), height - 1)
-        position = (x, y)
-        positions[dragged_node] = position
-        world.regions[dragged_node].pos = _image_to_world(
-            x, y, width, height, world_size
+    def _render(self) -> np.ndarray:
+        return _recolor_and_flatten(
+            self.world, self.document, self.original_region_pixels, self.region_masks
         )
-        node_artist.set_offsets([
-            positions[name] for name in world.regions
-        ])
-        labels[dragged_node].set_position((x + 8, y - 8))
-        update_edges()
 
-        old_mask = region_masks.get(dragged_node)
-        column = min(max(round(x), 0), width - 1)
-        row = min(max(round(y), 0), height - 1)
+    def _save(self) -> None:
+        Image.fromarray(self.pixels, mode="RGBA").save(self.output_path, format="PNG")
+
+    @property
+    def status(self) -> str:
+        pixel_count = sum(int(mask.sum()) for mask in self.region_masks.values())
+        return f"Matched regions: {len(self.region_masks)}/{len(self.world.regions)} ({pixel_count} pixels)"
+
+    def move_region(self, name: str, image_x: float, image_y: float) -> bool:
+        """Move a node; return True when its sampled fill changes the PNG."""
+        image_x = min(max(image_x, 0), self.width - 1)
+        image_y = min(max(image_y, 0), self.height - 1)
+        self.world.regions[name].pos = _image_to_world(
+            image_x, image_y, self.width, self.height, self.world_size
+        )
+
+        old_mask = self.region_masks.get(name)
+        column, row = round(image_x), round(image_y)
         if old_mask is not None and old_mask[row, column]:
-            mask_changed = False
+            return False
+
+        new_mask = _connected_fill(
+            self.base_pixels, image_x, image_y, self.border_mask  # type: ignore
+        )
+        if new_mask is None:
+            if old_mask is None:
+                return False
+            del self.region_masks[name]
         else:
-            new_mask = _connected_fill(original_region_pixels, x, y, border_pixels)
-            if new_mask is None:
-                region_masks.pop(dragged_node, None)
-                mask_changed = old_mask is not None
-            else:
-                region_masks[dragged_node] = new_mask
-                mask_changed = True
-        if mask_changed:
-            save_preview()
-            ax.set_title(
-                f"Matched regions: {len(region_masks)}/{len(world.regions)}; "
-                "drag nodes to adjust, then close the window"
-            )
+            self.region_masks[name] = new_mask
 
-    def on_release(_event) -> None:
-        nonlocal dragged_node
-        dragged_node = None
-
-    fig.canvas.mpl_connect("button_press_event", on_press)
-    fig.canvas.mpl_connect("motion_notify_event", on_motion)
-    fig.canvas.mpl_connect("button_release_event", on_release)
-    plt.show()
-    return output_path
+        self.pixels = self._render()
+        self._save()
+        return True

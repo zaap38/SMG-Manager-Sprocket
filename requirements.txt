@@ -1,5 +1,4 @@
-matplotlib
-networkx
 numpy
 pypdn
 Pillow
+Kivy>=2.3,<3
