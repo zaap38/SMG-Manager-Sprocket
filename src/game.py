@@ -2,7 +2,8 @@ import json
 import os
 import pickle
 from pathlib import Path
-from team import Team
+from blueprint_manager import TankData, TankStack
+from team import IRON, Team
 from world import World
 
 
@@ -36,10 +37,57 @@ class Game:
             self.teams[name] = new_team
             print("Team", name, "added. Current team count is", str(len(self.teams)) + '.')
 
+    def add_blueprint_to_team(self, team_name: str, filepath: str) -> TankData:
+        if team_name not in self.teams:
+            raise ValueError(f"Unknown team: {team_name}")
+        blueprint = TankData()
+        blueprint.load(filepath)
+        if not blueprint.valid:
+            raise ValueError(f"Invalid blueprint: {filepath}")
+        if blueprint.cost < 0:
+            raise ValueError("Blueprint cost cannot be negative.")
+        self.teams[team_name].blueprints[blueprint.name] = blueprint
+        return blueprint
+
+    def produce_tanks(self, team_name: str, blueprint_name: str,
+                      region_name: str, quantity: int) -> TankStack:
+        if team_name not in self.teams:
+            raise ValueError(f"Unknown team: {team_name}")
+        if region_name not in self.world.regions:
+            raise ValueError(f"Unknown region: {region_name}")
+        if quantity <= 0:
+            raise ValueError("Tank quantity must be greater than zero.")
+        team = self.teams[team_name]
+        if blueprint_name not in team.blueprints:
+            raise ValueError(f"Team '{team_name}' does not have blueprint '{blueprint_name}'.")
+        blueprint = team.blueprints[blueprint_name]
+        total_cost = blueprint.cost * quantity
+        available_iron = team.resources.get(IRON, 0)
+        if available_iron < total_cost:
+            raise ValueError(
+                f"Not enough iron for {quantity}x {blueprint.name}: "
+                f"need {total_cost:g}, have {available_iron:g}."
+            )
+        team.resources[IRON] = available_iron - total_cost
+
+        stack = next(
+            (item for item in self.world.regions[region_name].troops
+             if item.owner == team_name and item.blueprint_name == blueprint_name),
+            None,
+        )
+        if stack is None:
+            stack = TankStack(team_name, blueprint_name, quantity)
+            self.world.regions[region_name].troops.append(stack)
+        else:
+            stack.quantity += quantity
+        return stack
+
     def execute_command(self, command: str) -> None:
+        """Handle a singular command."""
         pass
 
     def execute_order(self, order_raw: str) -> None:
+        """Handle full order text from a player."""
         pass
 
     def advance_turn(self) -> None:
@@ -78,6 +126,7 @@ class Game:
                 project_data = json.load(json_file)
         project_data["name"] = self.name
         project_data["pickle_url"] = (Path("history") / turn_file).as_posix()
+        project_data["economy_version"] = 1
 
         temporary_json = project_file.with_suffix(project_file.suffix + ".tmp")
         temporary_json.write_text(
@@ -89,6 +138,7 @@ class Game:
         project_file = Path(filepath)
         with project_file.open("r", encoding="utf-8") as json_file:
             project_data = json.load(json_file)
+        legacy_economy = project_data.get("economy_version", 0) < 1
 
         pickle_url = project_data.get("pickle_url")
         if not pickle_url:
@@ -107,3 +157,12 @@ class Game:
         self.root = project_file.parent.as_posix().rstrip("/") + "/"
         self.name = project_data.get("name", project_file.stem)
         self.world.parent = self
+        for team in self.teams.values():
+            if "Dummy Tank" not in team.blueprints:
+                team.blueprints["Dummy Tank"] = TankData.dummy()
+            if "Dummy Tank II" not in team.blueprints:
+                team.blueprints["Dummy Tank II"] = TankData.dummy(
+                    "Dummy Tank II", 5.0
+                )
+            if legacy_economy and team.resources.get(IRON, 0) <= 0:
+                team.resources[IRON] = 100.0

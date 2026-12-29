@@ -25,6 +25,7 @@ from kivy.uix.widget import Widget
 
 from game import Game
 from rendering import DEFAULT_REGION_COLOR
+from team import IRON
 
 
 PROJECTS_ROOT = Path(__file__).resolve().parents[1] / "projects"
@@ -78,11 +79,13 @@ def create_project_files(name: str, selected_map: Path) -> tuple[Path, Path]:
 class MapEditorWidget(Widget):
     """Kivy canvas showing the PNG and draggable region graph nodes."""
 
-    def __init__(self, session, status_label: Label, on_select=None, **kwargs):
+    def __init__(self, session, status_label: Label, on_select=None,
+                 allow_drag: bool = True, **kwargs):
         super().__init__(**kwargs)
         self.session = session
         self.status_label = status_label
         self.on_select = on_select
+        self.allow_drag = allow_drag
         self.dragged_region: str | None = None
         self.region_names = list(session.world.regions)
         self.texture = Texture.create(
@@ -164,6 +167,13 @@ class MapEditorWidget(Widget):
                 Color(0, 0, 0, 1)
                 Line(circle=(center_x, center_y, 11), width=1.5)
 
+                outline = CoreLabel(
+                    text=name,
+                    font_size=14,
+                    bold=True,
+                    color=(0, 0, 0, 1),
+                )
+                outline.refresh()
                 label = CoreLabel(
                     text=name,
                     font_size=14,
@@ -171,12 +181,49 @@ class MapEditorWidget(Widget):
                     color=(1, 1, 1, 1),
                 )
                 label.refresh()
+                label_x = center_x + 13
+                label_y = center_y - label.texture.height / 2
+                Color(0, 0, 0, 1)
+                for offset_x, offset_y in (
+                    (-1, -1), (-1, 0), (-1, 1), (0, -1),
+                    (0, 1), (1, -1), (1, 0), (1, 1),
+                ):
+                    Rectangle(
+                        texture=outline.texture,
+                        pos=(label_x + offset_x, label_y + offset_y),
+                        size=outline.texture.size,
+                    )
                 Color(1, 1, 1, 1)
                 Rectangle(
                     texture=label.texture,
-                    pos=(center_x + 13, center_y - label.texture.height / 2),
+                    pos=(label_x, label_y),
                     size=label.texture.size,
                 )
+
+                if region.troops:
+                    tank_text = "\n".join(
+                        f"{stack.quantity}x {stack.blueprint_name}"
+                        for stack in region.troops
+                    )
+                    tank_label = CoreLabel(
+                        text=tank_text,
+                        font_size=12,
+                        color=(1, 1, 1, 1),
+                    )
+                    tank_label.refresh()
+                    tank_x = center_x + 13
+                    tank_y = center_y - 20 - tank_label.texture.height
+                    Color(0, 0, 0, 0.75)
+                    Rectangle(
+                        pos=(tank_x - 3, tank_y - 2),
+                        size=(tank_label.texture.width + 6, tank_label.texture.height + 4),
+                    )
+                    Color(1, 1, 1, 1)
+                    Rectangle(
+                        texture=tank_label.texture,
+                        pos=(tank_x, tank_y),
+                        size=tank_label.texture.size,
+                    )
 
     def on_touch_down(self, touch):
         if not self.collide_point(*touch.pos):
@@ -191,9 +238,11 @@ class MapEditorWidget(Widget):
                 nearest_distance = distance
         if nearest is None:
             return super().on_touch_down(touch)
-        self.dragged_region = nearest
         if self.on_select is not None:
             self.on_select(nearest)
+        if not self.allow_drag:
+            return True
+        self.dragged_region = nearest
         touch.grab(self)
         return True
 
@@ -464,9 +513,9 @@ class MapEditorScreen(Screen):
         save = Button(text="Save project", size_hint_y=None, height=44)
         save.bind(on_release=self._save_project)
         side_panel.add_widget(save)
-        back = Button(text="Project menu", size_hint_y=None, height=42)
-        back.bind(on_release=lambda *_: self.app.show("home"))
-        side_panel.add_widget(back)
+        finish = Button(text="Finish map creation", size_hint_y=None, height=42)
+        finish.bind(on_release=self._finish_map_creation)
+        side_panel.add_widget(finish)
 
         self.map_widget = MapEditorWidget(
             self.session, self.status, on_select=self._select_region
@@ -503,7 +552,7 @@ class MapEditorScreen(Screen):
         try:
             color = tuple(int(field.text) for field in self.team_rgb)
         except ValueError:
-            self.app.message("Enter an integer from 0 to 255 for each RGB value.")
+            self.app.message("Enter RGB integers from 0 to 255.")
             return
         if any(channel < 0 or channel > 255 for channel in color):
             self.app.message("RGB values must be between 0 and 255.")
@@ -609,12 +658,386 @@ class MapEditorScreen(Screen):
             return
         self.status.text = f"Saved | {self.session.status}"
 
+    def _finish_map_creation(self, *_args):
+        try:
+            self.game.save()
+        except Exception as error:
+            self.app.message(f"Could not save project: {error}")
+            return
+        self.app.open_game(self.game)
+
+
+class ProjectManagementScreen(Screen):
+    """Manage teams, ownership, blueprints, and tank stacks on a fixed map."""
+
+    def __init__(self, app, game: Game, **kwargs):
+        super().__init__(**kwargs)
+        self.app = app
+        self.game = game
+        self.session = game.world.render()
+        self.selected_region: str | None = None
+        self.pending_blueprint: Path | None = None
+        self._syncing_owner = False
+        self._syncing_team = False
+
+        root = BoxLayout(orientation="vertical", padding=8, spacing=6)
+        self.resource_bar = BoxLayout(
+            orientation="horizontal", size_hint_y=None, height=42, spacing=12,
+            padding=(10, 4),
+        )
+        root.add_widget(self.resource_bar)
+        layout = BoxLayout(orientation="horizontal", spacing=8)
+        controls = BoxLayout(orientation="vertical", size_hint_y=None, spacing=7, padding=4)
+        controls.bind(minimum_height=controls.setter("height"))
+        side_scroll = ScrollView(size_hint=(None, 1), width=460, do_scroll_x=False)
+        side_scroll.add_widget(controls)
+
+        controls.add_widget(Label(text=f"Manage: {game.name}", font_size=22,
+                                  size_hint_y=None, height=42))
+        self.status = Label(text="Select a region on the map", size_hint_y=None, height=44)
+        controls.add_widget(self.status)
+
+        controls.add_widget(Label(text="Region owner", size_hint_y=None, height=28))
+        self.owner_spinner = Spinner(
+            text="No owner", values=("No owner",), size_hint_y=None, height=38,
+            disabled=True,
+        )
+        self.owner_spinner.bind(text=self._owner_changed)
+        controls.add_widget(self.owner_spinner)
+
+        controls.add_widget(Label(text="Blueprints and production", size_hint_y=None, height=30))
+        self.team_spinner = Spinner(
+            text="Select team", values=(), size_hint_y=None, height=38
+        )
+        self.team_spinner.bind(text=self._team_changed)
+        controls.add_widget(self.team_spinner)
+        self.iron_label = Label(text="IRON: 0", size_hint_y=None, height=28)
+        controls.add_widget(self.iron_label)
+
+        blueprint_actions = BoxLayout(size_hint_y=None, height=38, spacing=5)
+        self.blueprint_path_label = Label(text="No blueprint selected", halign="left")
+        browse = Button(text="Browse", size_hint_x=None, width=82)
+        browse.bind(on_release=self._browse_blueprint)
+        blueprint_actions.add_widget(self.blueprint_path_label)
+        blueprint_actions.add_widget(browse)
+        controls.add_widget(blueprint_actions)
+        cost_row = BoxLayout(size_hint_y=None, height=38, spacing=5)
+        add_blueprint = Button(text="Add blueprint")
+        add_blueprint.bind(on_release=self._add_blueprint)
+        cost_row.add_widget(add_blueprint)
+        controls.add_widget(cost_row)
+
+        self.blueprint_spinner = Spinner(
+            text="Select blueprint", values=(), size_hint_y=None, height=38
+        )
+        controls.add_widget(self.blueprint_spinner)
+        production_row = BoxLayout(size_hint_y=None, height=38, spacing=5)
+        self.quantity_input = TextInput(
+            hint_text="Tank quantity", text="1", input_filter="int", multiline=False
+        )
+        self.quantity_input.bind(on_text_validate=self._produce_tanks)
+        produce = Button(text="Produce", size_hint_x=None, width=120)
+        produce.bind(on_release=self._produce_tanks)
+        production_row.add_widget(self.quantity_input)
+        production_row.add_widget(produce)
+        controls.add_widget(production_row)
+
+        controls.add_widget(Label(
+            text="Region tanks: count / move", size_hint_y=None, height=30
+        ))
+        troop_scroll = ScrollView(size_hint_y=None, height=126, do_scroll_x=False)
+        self.troop_rows = BoxLayout(
+            orientation="vertical", spacing=3, size_hint_y=None
+        )
+        self.troop_rows.bind(minimum_height=self.troop_rows.setter("height"))
+        troop_scroll.add_widget(self.troop_rows)
+        controls.add_widget(troop_scroll)
+
+        controls.add_widget(Label(text="Move destination", size_hint_y=None, height=28))
+        self.destination_spinner = Spinner(
+            text="Destination region", values=(), size_hint_y=None, height=38
+        )
+        controls.add_widget(self.destination_spinner)
+
+        save = Button(text="Save project", size_hint_y=None, height=42)
+        save.bind(on_release=self._save_project)
+        controls.add_widget(save)
+        back = Button(text="Project menu", size_hint_y=None, height=40)
+        back.bind(on_release=lambda *_: self.app.show("home"))
+        controls.add_widget(back)
+
+        self.map_widget = MapEditorWidget(
+            self.session, self.status, on_select=self._select_region, allow_drag=False
+        )
+        layout.add_widget(self.map_widget)
+        layout.add_widget(side_scroll)
+        root.add_widget(layout)
+        self.add_widget(root)
+        self._refresh_team_controls()
+
+    def _select_region(self, name: str):
+        self.selected_region = name
+        region = self.game.world.regions[name]
+        self._syncing_owner = True
+        self.owner_spinner.text = region.owner or "No owner"
+        self._syncing_owner = False
+        self.owner_spinner.disabled = False
+        self.status.text = f"Selected {name} | {self.session.status}"
+        self._refresh_region_controls()
+
+    def _owner_changed(self, _spinner, value: str):
+        if self._syncing_owner or self.selected_region is None:
+            return
+        owner = None if value == "No owner" else value
+        try:
+            self.game.world.set_owner(self.selected_region, owner)
+            self.game.save()
+        except (ValueError, OSError) as error:
+            self.app.message(str(error))
+            return
+        self._refresh_map()
+        self.status.text = f"Owner updated | {self.session.status}"
+
+    def _team_changed(self, _spinner, _value: str):
+        if self._syncing_team:
+            return
+        if self.pending_blueprint is not None:
+            expected_folder = Path(self.game.root) / "blueprints" / self.team_spinner.text
+            if self.pending_blueprint.parent != expected_folder:
+                self.pending_blueprint = None
+                self.blueprint_path_label.text = "No blueprint selected"
+        self._refresh_team_controls()
+
+    def _refresh_team_controls(self):
+        team_names = tuple(self.game.teams)
+        self.team_spinner.values = team_names
+        self.owner_spinner.values = ("No owner",) + team_names
+        if not team_names:
+            self._syncing_team = True
+            self.team_spinner.text = "No teams"
+            self._syncing_team = False
+            self.team_spinner.disabled = True
+            self.blueprint_spinner.values = ()
+            self.blueprint_spinner.text = "No blueprints"
+            self.iron_label.text = "IRON: 0"
+            return
+        self.team_spinner.disabled = False
+        if self.team_spinner.text not in team_names:
+            self._syncing_team = True
+            self.team_spinner.text = team_names[0]
+            self._syncing_team = False
+        team = self.game.teams[self.team_spinner.text]
+        self.iron_label.text = f"IRON: {team.resources.get(IRON, 0):g}"
+        self._refresh_resource_bar()
+        blueprint_names = tuple(team.blueprints)
+        self.blueprint_spinner.values = blueprint_names
+        if blueprint_names:
+            if self.blueprint_spinner.text not in blueprint_names:
+                self.blueprint_spinner.text = blueprint_names[0]
+        else:
+            self.blueprint_spinner.text = "No blueprints"
+        self._refresh_region_controls()
+
+    def _refresh_region_controls(self):
+        self.troop_rows.clear_widgets()
+        if self.selected_region is None:
+            self.destination_spinner.values = ()
+            self.destination_spinner.text = "Destination region"
+            self.troop_rows.add_widget(
+                Label(text="Select a region on the map", size_hint_y=None, height=32)
+            )
+            return
+        region = self.game.world.regions[self.selected_region]
+        for stack in region.troops:
+            row = BoxLayout(size_hint_y=None, height=34, spacing=4)
+            row.add_widget(Label(
+                text=f"{stack.blueprint_name} ({stack.owner})", halign="left",
+                size_hint_x=1,
+            ))
+            count_input = TextInput(
+                text=str(stack.quantity), hint_text="Count", input_filter="int",
+                multiline=False, size_hint_x=None, width=42,
+            )
+            count_input.bind(
+                on_text_validate=lambda field, target=stack:
+                self._set_tank_count(target, field.text)
+            )
+            move_input = TextInput(
+                text=str(stack.quantity), hint_text="Move", input_filter="int",
+                multiline=False, size_hint_x=None, width=42,
+            )
+            move_input.bind(
+                on_text_validate=lambda field, target=stack:
+                self._move_tanks(target, field.text)
+            )
+            set_count = Button(text="Set", size_hint_x=None, width=42)
+            set_count.bind(
+                on_release=lambda _button, target=stack, field=count_input:
+                self._set_tank_count(target, field.text)
+            )
+            move = Button(text="Move", size_hint_x=None, width=48)
+            move.bind(
+                on_release=lambda _button, target=stack, field=move_input:
+                self._move_tanks(target, field.text)
+            )
+            row.add_widget(count_input)
+            row.add_widget(move_input)
+            row.add_widget(set_count)
+            row.add_widget(move)
+            self.troop_rows.add_widget(row)
+        if not region.troops:
+            self.troop_rows.add_widget(
+                Label(text="No tanks in this region", size_hint_y=None, height=32)
+            )
+        destinations = tuple(name for name in self.game.world.regions
+                             if name != self.selected_region)
+        self.destination_spinner.values = destinations
+        self.destination_spinner.text = destinations[0] if destinations else "No destination"
+
+    def _set_tank_count(self, stack, count_text: str):
+        if self.selected_region is None:
+            return
+        try:
+            quantity = int(count_text)
+            self.game.world.set_tank_count(self.selected_region, stack, quantity)
+            self.game.save()
+        except (ValueError, OSError) as error:
+            self.app.message(str(error))
+            return
+        self._refresh_region_controls()
+        self.map_widget._redraw()
+        self.status.text = f"Tank count updated | {self.session.status}"
+
+    def _refresh_resource_bar(self):
+        self.resource_bar.clear_widgets()
+        for team in self.game.teams.values():
+            resources = "  |  ".join(
+                f"{name}: {amount:g}" for name, amount in team.resources.items()
+            ) or "No resources"
+            self.resource_bar.add_widget(
+                Label(text=f"{team.name}  {resources}", halign="left")
+            )
+
+    def _browse_blueprint(self, *_args):
+        chooser = FileChooserListView(
+            path=str(Path.home()), filters=["*.blueprint"], multiselect=False,
+            dirselect=False
+        )
+        content = BoxLayout(orientation="vertical", spacing=6, padding=8)
+        content.add_widget(chooser)
+        actions = BoxLayout(size_hint_y=None, height=42, spacing=6)
+        popup = Popup(title="Choose blueprint file", content=content, size_hint=(0.85, 0.85))
+        use_file = Button(text="Use selected file")
+        cancel = Button(text="Cancel")
+        cancel.bind(on_release=popup.dismiss)
+
+        def select_file(*_button_args):
+            if not chooser.selection:
+                self.app.message("Select a .blueprint file first.")
+                return
+            team_name = self.team_spinner.text
+            if team_name not in self.game.teams:
+                self.app.message("Choose a team before browsing for a blueprint.")
+                return
+            source = Path(chooser.selection[0])
+            if source.suffix.casefold() != ".blueprint" or not source.is_file():
+                self.app.message("Choose an existing .blueprint file.")
+                return
+            team_folder = Path(self.game.root) / "blueprints" / team_name
+            try:
+                team_folder.resolve().relative_to(Path(self.game.root).resolve())
+                team_folder.mkdir(parents=True, exist_ok=True)
+                self.pending_blueprint = team_folder / source.name
+                if source.resolve() != self.pending_blueprint.resolve():
+                    shutil.copy2(source, self.pending_blueprint)
+            except (OSError, ValueError) as error:
+                self.app.message(f"Could not add blueprint to project: {error}")
+                return
+            self.blueprint_path_label.text = self.pending_blueprint.name
+            popup.dismiss()
+
+        use_file.bind(on_release=select_file)
+        actions.add_widget(use_file)
+        actions.add_widget(cancel)
+        content.add_widget(actions)
+        popup.open()
+
+    def _add_blueprint(self, *_args):
+        if self.team_spinner.text not in self.game.teams:
+            self.app.message("Choose a team first.")
+            return
+        if self.pending_blueprint is None:
+            self.app.message("Choose a blueprint file first.")
+            return
+        try:
+            self.game.add_blueprint_to_team(
+                self.team_spinner.text, str(self.pending_blueprint)
+            )
+            self.game.save()
+        except (ValueError, OSError) as error:
+            self.app.message(str(error))
+            return
+        self._refresh_team_controls()
+        self.status.text = f"Blueprint added to {self.team_spinner.text}"
+
+    def _produce_tanks(self, *_args):
+        if self.selected_region is None:
+            self.app.message("Select a production region on the map first.")
+            return
+        try:
+            quantity = int(self.quantity_input.text)
+            self.game.produce_tanks(
+                self.team_spinner.text,
+                self.blueprint_spinner.text,
+                self.selected_region,
+                quantity,
+            )
+            self.game.save()
+        except (ValueError, OSError) as error:
+            self.app.message(str(error))
+            return
+        self._refresh_team_controls()
+        self._refresh_region_controls()
+        self.map_widget._redraw()
+        self.status.text = f"Produced tanks in {self.selected_region} | {self.session.status}"
+
+    def _move_tanks(self, stack, quantity_text: str):
+        if self.selected_region is None:
+            self.app.message("Select a source region on the map first.")
+            return
+        destination = self.destination_spinner.text
+        try:
+            quantity = int(quantity_text)
+            self.game.world.move_tank_stack(
+                self.selected_region, destination, stack, quantity
+            )
+            self.game.save()
+        except (ValueError, OSError) as error:
+            self.app.message(str(error))
+            return
+        self._refresh_region_controls()
+        self.map_widget._redraw()
+        self.status.text = f"Moved tank stack to {destination} | {self.session.status}"
+
+    def _refresh_map(self):
+        self.session.refresh()
+        self.map_widget._upload_texture()
+        self.map_widget._redraw()
+
+    def _save_project(self, *_args):
+        try:
+            self.game.save()
+        except OSError as error:
+            self.app.message(f"Could not save project: {error}")
+            return
+        self.status.text = f"Saved | {self.session.status}"
+
 
 class SMGManagerApp(App):
     title = "SMG Manager"
 
     def build(self):
-        Window.size = (1100, 900)
+        Window.fullscreen = "auto"
         self.screens = ScreenManager()
         self.screens.add_widget(HomeScreen(self, name="home"))
         self.screens.add_widget(NewProjectScreen(self, name="new_project"))
@@ -645,9 +1068,13 @@ class SMGManagerApp(App):
     def open_game(self, game: Game, create_map: bool = False):
         if "game" in self.screens.screen_names:
             self.screens.remove_widget(self.screens.get_screen("game"))
-        self.screens.add_widget(
-            MapEditorScreen(self, game, auto_create_regions=create_map, name="game")
-        )
+        if create_map:
+            screen = MapEditorScreen(
+                self, game, auto_create_regions=True, name="game"
+            )
+        else:
+            screen = ProjectManagementScreen(self, game, name="game")
+        self.screens.add_widget(screen)
         self.show("game")
 
     def message(self, message: str):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
+from blueprint_manager import TankStack
 from team import Team
 from rendering import MapRenderSession
 
@@ -22,7 +23,7 @@ class Region:
 
         self.neighbors: list[str] = []
         self.owner: str = ""
-        self.troops = []
+        self.troops: list[TankStack] = []
 
     def is_capital(self) -> bool:
         return self.capital != ""
@@ -125,6 +126,55 @@ class World:
         region.capital = team_name or ""
         if team_name is not None:
             region.owner = team_name
+
+    def set_owner(self, region_name: str, team_name: str | None) -> None:
+        if region_name not in self.regions:
+            raise ValueError(f"Unknown region: {region_name}")
+        if team_name is not None and team_name not in self.parent.teams:
+            raise ValueError(f"Unknown team: {team_name}")
+        self.regions[region_name].owner = team_name or ""
+
+    def move_tank_stack(self, source: str, destination: str, stack: TankStack,
+                        quantity: int | None = None) -> None:
+        if source not in self.regions or destination not in self.regions:
+            raise ValueError("Source and destination must be valid regions.")
+        if source == destination:
+            raise ValueError("Choose a different destination region.")
+        if stack not in self.regions[source].troops:
+            raise ValueError("That tank stack is no longer in the source region.")
+        quantity = stack.quantity if quantity is None else quantity
+        if quantity <= 0 or quantity > stack.quantity:
+            raise ValueError(f"Move quantity must be between 1 and {stack.quantity}.")
+        if quantity == stack.quantity:
+            self.regions[source].troops.remove(stack)
+            moving_stack = stack
+        else:
+            stack.quantity -= quantity
+            moving_stack = TankStack(stack.owner, stack.blueprint_name, quantity)
+        existing = next(
+            (item for item in self.regions[destination].troops
+             if item.owner == moving_stack.owner
+             and item.blueprint_name == moving_stack.blueprint_name),
+            None,
+        )
+        if existing is None:
+            self.regions[destination].troops.append(moving_stack)
+        else:
+            existing.quantity += moving_stack.quantity
+
+    def set_tank_count(self, region_name: str, stack: TankStack,
+                       quantity: int) -> None:
+        if region_name not in self.regions:
+            raise ValueError(f"Unknown region: {region_name}")
+        if quantity < 0:
+            raise ValueError("Tank count cannot be negative.")
+        troops = self.regions[region_name].troops
+        if stack not in troops:
+            raise ValueError("That tank stack is no longer in the region.")
+        if quantity == 0:
+            troops.remove(stack)
+        else:
+            stack.quantity = quantity
 
     def render(self, auto_create_regions: bool = False):
         return MapRenderSession(self, DIMW, auto_create_regions=auto_create_regions)

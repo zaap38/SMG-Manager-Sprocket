@@ -17,3 +17,6 @@ class Team:
     def init(self, name: str, color: tuple[int, int, int]):
         self.name = name
         self.color = color
+        self.resources[IRON] = 100.0
+        self.blueprints["Dummy Tank"] = TankData.dummy()
+        self.blueprints["Dummy Tank II"] = TankData.dummy("Dummy Tank II", 5.0)
