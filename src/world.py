@@ -1,11 +1,19 @@
+from __future__ import annotations
+from typing import TYPE_CHECKING
 from team import Team
+from rendering import render_world
 
+if TYPE_CHECKING:
+    from game import Game
+
+DIMW = (10, 10)
 
 class Region:
 
     def __init__(self) -> None:
         self.id: int = -1
         self.name: str = ""
+        self.pos: tuple[float, float] = (-1, -1)
 
         self.capital = ""
         self.factory = False
@@ -30,17 +38,21 @@ class Region:
 
 class World:
 
-    def __init__(self) -> None:
+    def __init__(self, parent: Game) -> None:
         self.regions: dict[str, Region] = {}  # name_str: Region
         self.borders: list[tuple[str, str]] = []  # [(name_str, name_str), ...]
 
-    def add_region(self, name, capital="") -> None:
+        self.parent: Game = parent  # ptr to parent game object
+
+    def add_region(self, name: str, pos: tuple[float, float]=(-1, -1), capital: str="") -> None:
         if name not in self.regions:
             region = Region()
             region.id = len(self.regions)
             region.name = name
+            region.pos = pos
             region.capital = capital
             region.owner = capital
+            self.regions[name] = region
             print("Region", name, "added. Current world contains", 
                   len(self.regions), "regions.")
         else:
@@ -56,4 +68,7 @@ class World:
             self.borders.append((r1, r2))
             self.regions[r1].neighbors.append(r2)
             self.regions[r2].neighbors.append(r1)
+
+    def render(self):
+        return render_world(self, DIMW)
     
