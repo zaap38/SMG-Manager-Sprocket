@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import colorsys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,7 +13,8 @@ if TYPE_CHECKING:
     from world import World
 
 
-DEFAULT_REGION_COLOR = (150, 150, 150)
+DEFAULT_REGION_COLOR = (255, 255, 255)
+REGION_COLOR_OPACITY = 0.3
 
 
 def find_map_file(project_root: str | Path) -> Path:
@@ -74,7 +74,7 @@ def _region_components(pixels: np.ndarray,
         if not np.any(remaining):
             break
         row, column = np.unravel_index(int(np.argmax(remaining)), remaining.shape)
-        ImageDraw.floodfill(component_image, (column, row), 128)
+        ImageDraw.floodfill(component_image, (column, row), 128)  # type: ignore
         component = (np.asarray(component_image) == 128) & ~processed
         processed |= component
         if int(component.sum()) < minimum_area:
@@ -100,29 +100,18 @@ def _connected_fill(pixels: np.ndarray, x: float, y: float) -> np.ndarray | None
     return np.asarray(fill_image) == 128
 
 
-def _flashy_color(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
-    """Keep the owner's hue while making it bright and saturated."""
-    red, green, blue = (channel / 255 for channel in rgb)
-    hue, saturation, _value = colorsys.rgb_to_hsv(red, green, blue)
-    vivid = colorsys.hsv_to_rgb(hue, max(saturation, 0.85), 1.0)
-    return tuple(round(channel * 255) for channel in vivid)  # type: ignore
-
-
 def _recolor_and_flatten(world, document, original_region_pixels,
                          region_masks: dict[str, np.ndarray]) -> np.ndarray:
-    """Flatten the map, then paint each detected region directly into the PNG."""
-    _region_layer(document).image[:] = original_region_pixels
-    flattened = document.flatten(asByte=True)
+    """Recolor region pixels and flatten them at the configured layer opacity."""
+    region_pixels = _region_layer(document).image
+    region_pixels[:] = original_region_pixels
     team_colors = {team.name: team.color for team in world.parent.teams.values()}
 
     for name, mask in region_masks.items():
         region = world.regions[name]
-        owner_color = _flashy_color(
-            team_colors.get(region.owner, DEFAULT_REGION_COLOR)
-        )
-        flattened[mask, :3] = owner_color
-        flattened[mask, 3] = 255
-    return flattened
+        owner_color = team_colors.get(region.owner, DEFAULT_REGION_COLOR)
+        region_pixels[mask] = (*owner_color, 255)
+    return document.flatten(asByte=True)
 
 
 class MapRenderSession:
@@ -137,7 +126,7 @@ class MapRenderSession:
         self.document = pypdn.read(str(source_path))
         self.region_layer = _region_layer(self.document)
         self.region_layer.visible = True
-        self.region_layer.opacity = 255
+        self.region_layer.opacity = round(255 * REGION_COLOR_OPACITY)
         self.region_layer.blendMode = pypdn.BlendType.Normal
         self.original_region_pixels = np.array(self.region_layer.image, copy=True)
         self.height, self.width, channels = self.original_region_pixels.shape
@@ -175,6 +164,11 @@ class MapRenderSession:
 
     def _save(self) -> None:
         Image.fromarray(self.pixels, mode="RGBA").save(self.output_path, format="PNG")
+
+    def refresh(self) -> None:
+        """Re-render after team colors or region ownership change."""
+        self.pixels = self._render()
+        self._save()
 
     @property
     def status(self) -> str:

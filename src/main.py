@@ -13,6 +13,7 @@ from kivy.graphics import Color, Ellipse, Line, Rectangle
 from kivy.graphics.texture import Texture
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.uix.checkbox import CheckBox
 from kivy.uix.filechooser import FileChooserListView
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
@@ -23,7 +24,7 @@ from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
 from game import Game
-from rendering import _flashy_color
+from rendering import DEFAULT_REGION_COLOR
 
 
 PROJECTS_ROOT = Path(__file__).resolve().parents[1] / "projects"
@@ -138,7 +139,7 @@ class MapEditorWidget(Widget):
         left, bottom, draw_width, draw_height = self._map_bounds()
         positions = self._region_screen_positions()
         owners = {
-            team.name: _flashy_color(team.color)
+            team.name: team.color
             for team in self.session.world.parent.teams.values()
         }
 
@@ -157,7 +158,7 @@ class MapEditorWidget(Widget):
 
             for name, region in self.session.world.regions.items():
                 center_x, center_y = positions[name]
-                color = owners.get(region.owner, _flashy_color((150, 150, 150)))
+                color = owners.get(region.owner, DEFAULT_REGION_COLOR)
                 Color(*(channel / 255 for channel in color), 1)
                 Ellipse(pos=(center_x - 11, center_y - 11), size=(22, 22))
                 Color(0, 0, 0, 1)
@@ -378,8 +379,13 @@ class MapEditorScreen(Screen):
 
         layout = BoxLayout(orientation="horizontal", padding=8, spacing=8)
         side_panel = BoxLayout(
-            orientation="vertical", size_hint_x=None, width=270, spacing=8
+            orientation="vertical", size_hint_y=None, spacing=8, padding=4
         )
+        side_panel.bind(minimum_height=side_panel.setter("height"))
+        side_scroll = ScrollView(
+            size_hint=(None, 1), width=300, do_scroll_x=False
+        )
+        side_scroll.add_widget(side_panel)
         heading = "Map creation" if auto_create_regions else "Map editor"
         side_panel.add_widget(Label(text=heading, font_size=22, size_hint_y=None, height=42))
         self.status = Label(
@@ -392,10 +398,54 @@ class MapEditorScreen(Screen):
         self.region_name = TextInput(
             hint_text="Select a node", multiline=False, size_hint_y=None, height=40
         )
+        self.region_name.bind(on_text_validate=self._rename_region)
         side_panel.add_widget(self.region_name)
         rename = Button(text="Rename region", size_hint_y=None, height=42)
         rename.bind(on_release=self._rename_region)
         side_panel.add_widget(rename)
+
+        mountain_row = BoxLayout(size_hint_y=None, height=38, spacing=8)
+        mountain_row.add_widget(Label(text="Mountain region"))
+        self.mountain_checkbox = CheckBox(size_hint_x=None, width=48)
+        self.mountain_checkbox.bind(active=self._mountain_changed)
+        mountain_row.add_widget(self.mountain_checkbox)
+        side_panel.add_widget(mountain_row)
+
+        side_panel.add_widget(Label(text="Teams", size_hint_y=None, height=28))
+        self.team_name = TextInput(
+            hint_text="Team name", multiline=False, size_hint_y=None, height=38
+        )
+        side_panel.add_widget(self.team_name)
+        rgb_row = BoxLayout(size_hint_y=None, height=38, spacing=4)
+        self.team_rgb = [
+            TextInput(
+                hint_text=channel,
+                text="0",
+                input_filter="int",
+                multiline=False,
+            )
+            for channel in ("R", "G", "B")
+        ]
+        for field in self.team_rgb:
+            rgb_row.add_widget(field)
+        side_panel.add_widget(rgb_row)
+        add_team = Button(text="Create team", size_hint_y=None, height=40)
+        add_team.bind(on_release=self._create_team)
+        side_panel.add_widget(add_team)
+        self.team_summary = Label(text="No teams", size_hint_y=None, height=40)
+        side_panel.add_widget(self.team_summary)
+
+        side_panel.add_widget(Label(text="Assign capital", size_hint_y=None, height=28))
+        self.capital_team = Spinner(
+            text="No capital",
+            values=("No capital",),
+            size_hint_y=None,
+            height=38,
+            disabled=True,
+        )
+        self._syncing_capital = False
+        self.capital_team.bind(text=self._capital_selection_changed)
+        side_panel.add_widget(self.capital_team)
 
         side_panel.add_widget(Label(text="Graph edge", size_hint_y=None, height=28))
         self.edge_first = Spinner(text="First region", size_hint_y=None, height=40)
@@ -407,7 +457,7 @@ class MapEditorScreen(Screen):
         side_panel.add_widget(add_edge)
         self.edge_rows = BoxLayout(orientation="vertical", spacing=4, size_hint_y=None)
         self.edge_rows.bind(minimum_height=self.edge_rows.setter("height"))
-        edge_scroll = ScrollView()
+        edge_scroll = ScrollView(size_hint_y=None, height=150)
         edge_scroll.add_widget(self.edge_rows)
         side_panel.add_widget(edge_scroll)
 
@@ -422,14 +472,78 @@ class MapEditorScreen(Screen):
             self.session, self.status, on_select=self._select_region
         )
         layout.add_widget(self.map_widget)
-        layout.add_widget(side_panel)
+        layout.add_widget(side_scroll)
         self.add_widget(layout)
         self._refresh_edge_controls()
+        self._refresh_teams()
 
     def _select_region(self, name: str):
         self.selected_region = name
+        region = self.game.world.regions[name]
         self.region_name.text = name
+        self.mountain_checkbox.active = region.mountain
+        self._syncing_capital = True
+        self.capital_team.text = region.capital or "No capital"
+        self._syncing_capital = False
+        self.capital_team.disabled = False
         self.status.text = f"Selected: {name} | {self.session.status}"
+
+    def _mountain_changed(self, _checkbox, active: bool):
+        if self.selected_region is not None:
+            self.game.world.regions[self.selected_region].mountain = active
+
+    def _create_team(self, *_args):
+        name = self.team_name.text.strip()
+        if not name:
+            self.app.message("Enter a team name.")
+            return
+        if name in self.game.teams:
+            self.app.message(f"Team '{name}' already exists.")
+            return
+        try:
+            color = tuple(int(field.text) for field in self.team_rgb)
+        except ValueError:
+            self.app.message("Enter an integer from 0 to 255 for each RGB value.")
+            return
+        if any(channel < 0 or channel > 255 for channel in color):
+            self.app.message("RGB values must be between 0 and 255.")
+            return
+        self.game.add_team(name, color)  # type: ignore
+        self.team_name.text = ""
+        self._refresh_teams()
+        self._refresh_map()
+
+    def _refresh_teams(self):
+        names = tuple(self.game.teams)
+        self.capital_team.values = ("No capital",) + names
+        if self.capital_team.text not in self.capital_team.values:
+            self._syncing_capital = True
+            self.capital_team.text = "No capital"
+            self._syncing_capital = False
+        self.team_summary.text = (
+            "\n".join(
+                f"{team.name}: {team.color}"
+                for team in self.game.teams.values()
+            )
+            or "No teams"
+        )
+
+    def _capital_selection_changed(self, _spinner, value: str):
+        if self._syncing_capital or self.selected_region is None:
+            return
+        team_name = None if value == "No capital" else value
+        try:
+            self.game.world.set_capital(self.selected_region, team_name)
+        except ValueError as error:
+            self.app.message(str(error))
+            return
+        self._refresh_map()
+        self.status.text = f"Capital updated | {self.session.status}"
+
+    def _refresh_map(self):
+        self.session.refresh()
+        self.map_widget._upload_texture()
+        self.map_widget._redraw()
 
     def _rename_region(self, *_args):
         if self.selected_region is None:
@@ -446,6 +560,7 @@ class MapEditorScreen(Screen):
             self.session.region_masks[new_name] = self.session.region_masks.pop(old_name)
         self.selected_region = new_name
         self._refresh_edge_controls()
+        self._refresh_teams()
         self.map_widget._redraw()
         self.status.text = f"Renamed to {new_name} | {self.session.status}"
 

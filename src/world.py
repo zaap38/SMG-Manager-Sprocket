@@ -110,6 +110,22 @@ class World:
             for first, second in self.borders
         ]
 
+    def set_capital(self, region_name: str, team_name: str | None) -> None:
+        if region_name not in self.regions:
+            raise ValueError(f"Unknown region: {region_name}")
+        if team_name is not None and team_name not in self.parent.teams:
+            raise ValueError(f"Unknown team: {team_name}")
+        region = self.regions[region_name]
+        if team_name is not None:
+            for other in self.regions.values():
+                if other.name != region_name and other.capital == team_name:
+                    other.capital = ""
+        elif region.capital and region.owner == region.capital:
+            region.owner = ""
+        region.capital = team_name or ""
+        if team_name is not None:
+            region.owner = team_name
+
     def render(self, auto_create_regions: bool = False):
         return MapRenderSession(self, DIMW, auto_create_regions=auto_create_regions)
     
