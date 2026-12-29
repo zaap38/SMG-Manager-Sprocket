@@ -1033,7 +1033,10 @@ class ProjectManagementScreen(Screen):
         if team is None:
             return 0
         blueprint = team.blueprints.get(stack.blueprint_name)
-        return int(getattr(blueprint, "movement_points", 0)) if blueprint else 0
+        if blueprint is None:
+            return 0
+        # Older saved TankData objects predate the movement_points field.
+        return int(getattr(blueprint, "movement_points", 2))
 
     def _route_movement_cost(self, stack, destination: str) -> float:
         if self.selected_region is None:
