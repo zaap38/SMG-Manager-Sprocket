@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 DEFAULT_REGION_COLOR = (255, 255, 255)
-REGION_COLOR_OPACITY = 0.3
+REGION_COLOR_OPACITY = 0.7
 
 
 def find_map_file(project_root: str | Path) -> Path:
