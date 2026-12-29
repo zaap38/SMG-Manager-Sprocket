@@ -55,6 +55,9 @@ class Game:
             raise ValueError(f"Unknown team: {team_name}")
         if region_name not in self.world.regions:
             raise ValueError(f"Unknown region: {region_name}")
+        region = self.world.regions[region_name]
+        if not (region.is_capital() or region.factory):
+            raise ValueError("Tanks can only be produced at capitals or factories.")
         if quantity <= 0:
             raise ValueError("Tank quantity must be greater than zero.")
         team = self.teams[team_name]
@@ -71,13 +74,13 @@ class Game:
         team.resources[IRON] = available_iron - total_cost
 
         stack = next(
-            (item for item in self.world.regions[region_name].troops
+            (item for item in region.troops
              if item.owner == team_name and item.blueprint_name == blueprint_name),
             None,
         )
         if stack is None:
             stack = TankStack(team_name, blueprint_name, quantity)
-            self.world.regions[region_name].troops.append(stack)
+            region.troops.append(stack)
         else:
             stack.quantity += quantity
         return stack

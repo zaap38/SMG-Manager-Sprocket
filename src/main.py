@@ -142,6 +142,8 @@ class MapEditorWidget(Widget):
         self.dragged_region: str | None = None
         mountain_path = Path(__file__).resolve().parents[1] / "resources" / "sprites" / "mountain.png"
         self.mountain_texture = CoreImage(str(mountain_path)).texture
+        factory_path = Path(__file__).resolve().parents[1] / "resources" / "sprites" / "factory.png"
+        self.factory_texture = CoreImage(str(factory_path)).texture
         self.region_names = list(session.world.regions)
         self.texture = Texture.create(
             size=(session.width, session.height), colorfmt="rgba"
@@ -254,15 +256,21 @@ class MapEditorWidget(Widget):
                     pos=(label_x, label_y),
                     size=label.texture.size,
                 )
-                if region.mountain:
-                    mountain_size = 20
+                icon_x = label_x + label.texture.width + 4
+                for enabled, icon_texture in (
+                    (region.mountain, self.mountain_texture),
+                    (region.factory, self.factory_texture),
+                ):
+                    if not enabled:
+                        continue
+                    icon_size = 20
                     Color(1, 1, 1, 1)
                     Rectangle(
-                        texture=self.mountain_texture,
-                        pos=(label_x + label.texture.width + 4,
-                             center_y - mountain_size / 2),
-                        size=(mountain_size, mountain_size),
+                        texture=icon_texture,
+                        pos=(icon_x, center_y - icon_size / 2),
+                        size=(icon_size, icon_size),
                     )
+                    icon_x += icon_size + 3
 
                 if region.troops:
                     tank_x = center_x + 13
@@ -530,12 +538,16 @@ class MapEditorScreen(Screen):
         rename.bind(on_release=self._rename_region)
         side_panel.add_widget(rename)
 
-        mountain_row = BoxLayout(size_hint_y=None, height=38, spacing=8)
-        mountain_row.add_widget(Label(text="Mountain region"))
+        terrain_row = BoxLayout(size_hint_y=None, height=38, spacing=4)
+        terrain_row.add_widget(Label(text="Mountain", size_hint_x=1))
         self.mountain_checkbox = CheckBox(size_hint_x=None, width=48)
         self.mountain_checkbox.bind(active=self._mountain_changed)
-        mountain_row.add_widget(self.mountain_checkbox)
-        side_panel.add_widget(mountain_row)
+        terrain_row.add_widget(self.mountain_checkbox)
+        terrain_row.add_widget(Label(text="Factory", size_hint_x=1))
+        self.factory_checkbox = CheckBox(size_hint_x=None, width=48)
+        self.factory_checkbox.bind(active=self._factory_changed)
+        terrain_row.add_widget(self.factory_checkbox)
+        side_panel.add_widget(terrain_row)
 
         side_panel.add_widget(Label(text="Teams", size_hint_y=None, height=28))
         self.team_name = TextInput(
@@ -609,6 +621,7 @@ class MapEditorScreen(Screen):
         region = self.game.world.regions[name]
         self.region_name.text = name
         self.mountain_checkbox.active = region.mountain
+        self.factory_checkbox.active = region.factory
         self._syncing_capital = True
         self.capital_team.text = region.capital or "No capital"
         self._syncing_capital = False
@@ -618,6 +631,12 @@ class MapEditorScreen(Screen):
     def _mountain_changed(self, _checkbox, active: bool):
         if self.selected_region is not None:
             self.game.world.regions[self.selected_region].mountain = active
+            self.map_widget._redraw()
+
+    def _factory_changed(self, _checkbox, active: bool):
+        if self.selected_region is not None:
+            self.game.world.regions[self.selected_region].factory = active
+            self.map_widget._redraw()
 
     def _create_team(self, *_args):
         name = self.team_name.text.strip()
@@ -785,14 +804,15 @@ class ProjectManagementScreen(Screen):
         controls.add_widget(self.owner_spinner)
 
         controls.add_widget(Label(text="Deploy tanks", size_hint_y=None, height=30))
-        self.team_spinner = Spinner(
-            text="Select team", values=(), size_hint_y=None, height=38
-        )
-        self.team_spinner.bind(text=self._team_changed)
-        controls.add_widget(self.team_spinner)
         self.iron_label = Label(text="IRON: 0", size_hint_y=None, height=28)
         controls.add_widget(self.iron_label)
 
+        controls.add_widget(Label(text="Blueprint team", size_hint_y=None, height=28))
+        self.blueprint_team_spinner = Spinner(
+            text="Select team", values=(), size_hint_y=None, height=38
+        )
+        self.blueprint_team_spinner.bind(text=self._team_changed)
+        controls.add_widget(self.blueprint_team_spinner)
         blueprint_actions = BoxLayout(size_hint_y=None, height=38, spacing=5)
         self.blueprint_path_label = Label(text="No blueprint selected", halign="left")
         browse = Button(text="Browse", size_hint_x=None, width=82)
@@ -809,16 +829,20 @@ class ProjectManagementScreen(Screen):
         self.blueprint_spinner = TeamColorSpinner(
             text="Select blueprint", values=(), size_hint_y=None, height=38
         )
+        self.blueprint_spinner.bind(text=self._update_production_preview)
         controls.add_widget(self.blueprint_spinner)
         production_row = BoxLayout(size_hint_y=None, height=38, spacing=5)
         self.quantity_input = TextInput(
             hint_text="Tank quantity", text="1", input_filter="int", multiline=False
         )
+        self.quantity_input.bind(text=self._update_production_preview)
         self.quantity_input.bind(on_text_validate=self._produce_tanks)
-        produce = Button(text="Produce", size_hint_x=None, width=120)
-        produce.bind(on_release=self._produce_tanks)
+        self.produce_button = Button(
+            text="Produce (0 IRON)", size_hint_x=None, width=150
+        )
+        self.produce_button.bind(on_release=self._produce_tanks)
         production_row.add_widget(self.quantity_input)
-        production_row.add_widget(produce)
+        production_row.add_widget(self.produce_button)
         controls.add_widget(production_row)
 
         controls.add_widget(Label(
@@ -914,13 +938,16 @@ class ProjectManagementScreen(Screen):
             self.app.message(str(error))
             return
         self._refresh_map()
+        self._refresh_region_controls()
         self.status.text = f"Owner updated | {self.session.status}"
 
     def _team_changed(self, _spinner, _value: str):
         if self._syncing_team:
             return
         if self.pending_blueprint is not None:
-            expected_folder = Path(self.game.root) / "blueprints" / self.team_spinner.text
+            expected_folder = (
+                Path(self.game.root) / "blueprints" / self.blueprint_team_spinner.text
+            )
             if self.pending_blueprint.parent != expected_folder:
                 self.pending_blueprint = None
                 self.blueprint_path_label.text = "No blueprint selected"
@@ -928,43 +955,36 @@ class ProjectManagementScreen(Screen):
 
     def _refresh_team_controls(self):
         team_names = tuple(self.game.teams)
-        self.team_spinner.values = team_names
+        self.blueprint_team_spinner.values = team_names
         self.owner_spinner.values = ("No owner",) + team_names
         if not team_names:
             self._syncing_team = True
-            self.team_spinner.text = "No teams"
+            self.blueprint_team_spinner.text = "No teams"
             self._syncing_team = False
-            self.team_spinner.disabled = True
+            self.blueprint_team_spinner.disabled = True
             self.blueprint_spinner.values = ()
             self.blueprint_spinner.set_item_colors({})
             self.blueprint_spinner.text = "No blueprints"
             self.iron_label.text = "IRON: 0"
             return
-        self.team_spinner.disabled = False
-        if self.team_spinner.text not in team_names:
+        self.blueprint_team_spinner.disabled = False
+        if self.blueprint_team_spinner.text not in team_names:
             self._syncing_team = True
-            self.team_spinner.text = team_names[0]
+            self.blueprint_team_spinner.text = team_names[0]
             self._syncing_team = False
-        team = self.game.teams[self.team_spinner.text]
-        self.iron_label.text = f"IRON: {team.resources.get(IRON, 0):g}"
         self._refresh_resource_bar()
-        blueprint_names = tuple(team.blueprints)
-        team_color = team.color
-        self.blueprint_spinner.set_item_colors({
-            name: team_color for name in blueprint_names
-        })
-        self.blueprint_spinner.values = blueprint_names
-        if blueprint_names:
-            if self.blueprint_spinner.text not in blueprint_names:
-                self.blueprint_spinner.text = blueprint_names[0]
-        else:
-            self.blueprint_spinner.text = "No blueprints"
         self._refresh_region_controls()
 
     def _refresh_region_controls(self):
         self.troop_rows.clear_widgets()
         self._move_inputs = []
         if self.selected_region is None:
+            self.quantity_input.disabled = True
+            self.produce_button.disabled = True
+            self.iron_label.text = "IRON: 0"
+            self.blueprint_spinner.values = ()
+            self.blueprint_spinner.set_item_colors({})
+            self.blueprint_spinner.text = "No blueprints"
             self.destination_spinner.values = ()
             self.destination_spinner.text = "Destination region"
             self.region_blueprint_spinner.values = ()
@@ -973,8 +993,28 @@ class ProjectManagementScreen(Screen):
             self.troop_rows.add_widget(
                 Label(text="Select a region on the map", size_hint_y=None, height=32)
             )
+            self._update_production_preview()
             return
         region = self.game.world.regions[self.selected_region]
+        can_produce = region.is_capital() or region.factory
+        owner = self.game.teams.get(region.owner)
+        blueprint_names = tuple(owner.blueprints) if owner is not None else ()
+        self.blueprint_spinner.set_item_colors({
+            blueprint_name: owner.color for blueprint_name in blueprint_names
+        } if owner is not None else {})
+        self.blueprint_spinner.values = blueprint_names
+        if blueprint_names:
+            if self.blueprint_spinner.text not in blueprint_names:
+                self.blueprint_spinner.text = blueprint_names[0]
+        else:
+            self.blueprint_spinner.text = "No blueprints"
+        self.iron_label.text = (
+            f"IRON: {owner.resources.get(IRON, 0):g}" if owner else "IRON: 0"
+        )
+        can_produce = can_produce and owner is not None and bool(blueprint_names)
+        self.quantity_input.disabled = not can_produce
+        self.produce_button.disabled = not can_produce
+        self._update_production_preview()
         stack_labels = tuple(
             f"{stack.blueprint_name} ({stack.owner})" for stack in region.troops
         )
@@ -1018,6 +1058,7 @@ class ProjectManagementScreen(Screen):
             row.add_widget(move_input)
             row.add_widget(move)
             self.troop_rows.add_widget(row)
+
         if not region.troops:
             self.troop_rows.add_widget(
                 Label(text="No tanks in this region", size_hint_y=None, height=32)
@@ -1027,6 +1068,24 @@ class ProjectManagementScreen(Screen):
         self.destination_spinner.values = destinations
         self.destination_spinner.text = destinations[0] if destinations else "No destination"
         self._refresh_move_field_ranges()
+
+    def _update_production_preview(self, *_args):
+        quantity_text = self.quantity_input.text.strip()
+        try:
+            quantity = int(quantity_text)
+        except ValueError:
+            quantity = 0
+
+        team = None
+        if self.selected_region is not None:
+            region = self.game.world.regions[self.selected_region]
+            team = self.game.teams.get(region.owner)
+        blueprint = (
+            team.blueprints.get(self.blueprint_spinner.text)
+            if team is not None else None
+        )
+        total_cost = blueprint.cost * quantity if blueprint is not None else 0
+        self.produce_button.text = f"Produce ({total_cost:g} IRON)"
 
     def _stack_movement_points(self, stack) -> int:
         team = self.game.teams.get(stack.owner)
@@ -1169,7 +1228,7 @@ class ProjectManagementScreen(Screen):
             if not chooser.selection:
                 self.app.message("Select a .blueprint file first.")
                 return
-            team_name = self.team_spinner.text
+            team_name = self.blueprint_team_spinner.text
             if team_name not in self.game.teams:
                 self.app.message("Choose a team before browsing for a blueprint.")
                 return
@@ -1197,7 +1256,7 @@ class ProjectManagementScreen(Screen):
         popup.open()
 
     def _add_blueprint(self, *_args):
-        if self.team_spinner.text not in self.game.teams:
+        if self.blueprint_team_spinner.text not in self.game.teams:
             self.app.message("Choose a team first.")
             return
         if self.pending_blueprint is None:
@@ -1205,23 +1264,30 @@ class ProjectManagementScreen(Screen):
             return
         try:
             self.game.add_blueprint_to_team(
-                self.team_spinner.text, str(self.pending_blueprint)
+                self.blueprint_team_spinner.text, str(self.pending_blueprint)
             )
             self.game.save()
         except (ValueError, OSError) as error:
             self.app.message(str(error))
             return
         self._refresh_team_controls()
-        self.status.text = f"Blueprint added to {self.team_spinner.text}"
+        self.status.text = f"Blueprint added to {self.blueprint_team_spinner.text}"
 
     def _produce_tanks(self, *_args):
         if self.selected_region is None:
             self.app.message("Select a production region on the map first.")
             return
+        region = self.game.world.regions[self.selected_region]
+        if region.owner not in self.game.teams:
+            self.app.message("Assign an owner to this region before producing tanks.")
+            return
+        if not (region.is_capital() or region.factory):
+            self.app.message("Tanks can only be produced at capitals or factories.")
+            return
         try:
             quantity = int(self.quantity_input.text)
             self.game.produce_tanks(
-                self.team_spinner.text,
+                region.owner,
                 self.blueprint_spinner.text,
                 self.selected_region,
                 quantity,
