@@ -9,6 +9,7 @@ class TankData:
         self.name = ""
         self.blueprint_src = ""
         self.valid = False
+        self.movement_points = 0
 
     def load(self, filepath):
         self.blueprint_src = str(filepath)
@@ -22,6 +23,7 @@ class TankData:
         blueprint.name = name
         blueprint.cost = cost
         blueprint.valid = True
+        blueprint.movement_points = 2
         return blueprint
 
     def analyze(self, filepath) -> tuple[str, float]:

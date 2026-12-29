@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import heapq
 import shutil
 from pathlib import Path
 
 from kivy.app import App
+from kivy.core.image import Image as CoreImage
 from kivy.core.text import Label as CoreLabel
 from kivy.core.window import Window
 from kivy.graphics import Color, Ellipse, Line, Rectangle
@@ -16,6 +18,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.checkbox import CheckBox
 from kivy.uix.filechooser import FileChooserListView
+from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.screenmanager import Screen, ScreenManager
@@ -137,6 +140,8 @@ class MapEditorWidget(Widget):
         self.on_select = on_select
         self.allow_drag = allow_drag
         self.dragged_region: str | None = None
+        mountain_path = Path(__file__).resolve().parents[1] / "resources" / "sprites" / "mountain.png"
+        self.mountain_texture = CoreImage(str(mountain_path)).texture
         self.region_names = list(session.world.regions)
         self.texture = Texture.create(
             size=(session.width, session.height), colorfmt="rgba"
@@ -249,31 +254,53 @@ class MapEditorWidget(Widget):
                     pos=(label_x, label_y),
                     size=label.texture.size,
                 )
-
-                if region.troops:
-                    tank_text = "\n".join(
-                        f"{stack.quantity}x {stack.blueprint_name}"
-                        for stack in region.troops
-                    )
-                    tank_label = CoreLabel(
-                        text=tank_text,
-                        font_size=12,
-                        color=(1, 1, 1, 1),
-                    )
-                    tank_label.refresh()
-                    tank_x = center_x + 13
-                    tank_y = center_y - 20 - tank_label.texture.height
-                    Color(0, 0, 0, 0.75)
-                    Rectangle(
-                        pos=(tank_x - 3, tank_y - 2),
-                        size=(tank_label.texture.width + 6, tank_label.texture.height + 4),
-                    )
+                if region.mountain:
+                    mountain_size = 20
                     Color(1, 1, 1, 1)
                     Rectangle(
-                        texture=tank_label.texture,
-                        pos=(tank_x, tank_y),
-                        size=tank_label.texture.size,
+                        texture=self.mountain_texture,
+                        pos=(label_x + label.texture.width + 4,
+                             center_y - mountain_size / 2),
+                        size=(mountain_size, mountain_size),
                     )
+
+                if region.troops:
+                    tank_x = center_x + 13
+                    tank_labels = []
+                    for stack in region.troops:
+                        tank_label = CoreLabel(
+                            text=f"{stack.quantity}x {stack.blueprint_name}",
+                            font_size=12,
+                            color=(1, 1, 1, 1),
+                        )
+                        tank_label.refresh()
+                        tank_labels.append((stack, tank_label))
+                    total_height = sum(
+                        label.texture.height + 6 for _, label in tank_labels
+                    )
+                    tank_y = center_y - 20 - total_height
+                    for stack, tank_label in tank_labels:
+                        box_width = tank_label.texture.width + 8
+                        box_height = tank_label.texture.height + 4
+                        box_y = tank_y
+                        Color(0, 0, 0, 0.75)
+                        Rectangle(
+                            pos=(tank_x - 4, box_y - 2),
+                            size=(box_width, box_height),
+                        )
+                        team_color = owners.get(stack.owner, DEFAULT_REGION_COLOR)
+                        Color(*(channel / 255 for channel in team_color), 1)
+                        Line(
+                            rectangle=(tank_x - 4, box_y - 2, box_width, box_height),
+                            width=1.5,
+                        )
+                        Color(1, 1, 1, 1)
+                        Rectangle(
+                            texture=tank_label.texture,
+                            pos=(tank_x, box_y),
+                            size=tank_label.texture.size,
+                        )
+                        tank_y += tank_label.texture.height + 6
 
     def on_touch_down(self, touch):
         if not self.collide_point(*touch.pos):
@@ -563,7 +590,8 @@ class MapEditorScreen(Screen):
         save = Button(text="Save project", size_hint_y=None, height=44)
         save.bind(on_release=self._save_project)
         side_panel.add_widget(save)
-        finish = Button(text="Finish map creation", size_hint_y=None, height=42)
+        finish_text = "Finish map creation" if auto_create_regions else "Return to map"
+        finish = Button(text=finish_text, size_hint_y=None, height=42)
         finish.bind(on_release=self._finish_map_creation)
         side_panel.add_widget(finish)
 
@@ -833,6 +861,7 @@ class ProjectManagementScreen(Screen):
         self.destination_spinner = Spinner(
             text="Destination region", values=(), size_hint_y=None, height=38
         )
+        self.destination_spinner.bind(text=self._refresh_move_field_ranges)
         controls.add_widget(self.destination_spinner)
         move_selected = Button(
             text="Move selected tanks", size_hint_y=None, height=38
@@ -850,7 +879,15 @@ class ProjectManagementScreen(Screen):
         self.map_widget = MapEditorWidget(
             self.session, self.status, on_select=self._select_region, allow_drag=False
         )
-        layout.add_widget(self.map_widget)
+        map_area = FloatLayout()
+        map_area.add_widget(self.map_widget)
+        edit_map = Button(
+            text="Map editor", size_hint=(None, None), size=(140, 42),
+            pos_hint={"right": 0.99, "top": 0.99},
+        )
+        edit_map.bind(on_release=lambda *_: self.app.open_map_editor(self.game))
+        map_area.add_widget(edit_map)
+        layout.add_widget(map_area)
         layout.add_widget(side_scroll)
         root.add_widget(layout)
         self.add_widget(root)
@@ -968,6 +1005,7 @@ class ProjectManagementScreen(Screen):
                 multiline=False, size_hint_x=None, width=42,
             )
             self._move_inputs.append((stack, move_input))
+            move_input.background_color = (1, 1, 1, 1)
             move_input.bind(
                 on_text_validate=lambda field, target=stack:
                 self._move_tanks(target, field.text)
@@ -988,6 +1026,55 @@ class ProjectManagementScreen(Screen):
                              if name != self.selected_region)
         self.destination_spinner.values = destinations
         self.destination_spinner.text = destinations[0] if destinations else "No destination"
+        self._refresh_move_field_ranges()
+
+    def _stack_movement_points(self, stack) -> int:
+        team = self.game.teams.get(stack.owner)
+        if team is None:
+            return 0
+        blueprint = team.blueprints.get(stack.blueprint_name)
+        return int(getattr(blueprint, "movement_points", 0)) if blueprint else 0
+
+    def _route_movement_cost(self, stack, destination: str) -> float:
+        if self.selected_region is None:
+            return float("inf")
+        world = self.game.world
+        source = self.selected_region
+        if source == destination:
+            return 0
+        movement_points = self._stack_movement_points(stack)
+        mountain_penalty = movement_points != 1
+        pending = [(0, source)]
+        best_cost = {source: 0}
+        while pending:
+            cost, current = heapq.heappop(pending)
+            if current == destination:
+                return cost
+            if cost != best_cost[current]:
+                continue
+            for neighbor in world.regions[current].neighbors:
+                if neighbor not in world.regions:
+                    continue
+                step_cost = 1 + int(
+                    mountain_penalty and world.regions[neighbor].mountain
+                )
+                new_cost = cost + step_cost
+                if new_cost < best_cost.get(neighbor, float("inf")):
+                    best_cost[neighbor] = new_cost
+                    heapq.heappush(pending, (new_cost, neighbor))
+        return float("inf")
+
+    def _refresh_move_field_ranges(self, *_args):
+        destination = self.destination_spinner.text
+        for stack, field in self._move_inputs:
+            in_range = (
+                destination in self.game.world.regions
+                and self._route_movement_cost(stack, destination)
+                <= self._stack_movement_points(stack)
+            )
+            field.background_color = (
+                (1, 0.58, 0.58, 1) if not in_range else (1, 1, 1, 1)
+            )
 
     def _region_stack_changed(self, _spinner, value: str):
         stack = getattr(self, "_region_stacks_by_label", {}).get(value)
@@ -1219,6 +1306,12 @@ class SMGManagerApp(App):
         else:
             screen = ProjectManagementScreen(self, game, name="game")
         self.screens.add_widget(screen)
+        self.show("game")
+
+    def open_map_editor(self, game: Game):
+        if "game" in self.screens.screen_names:
+            self.screens.remove_widget(self.screens.get_screen("game"))
+        self.screens.add_widget(MapEditorScreen(self, game, name="game"))
         self.show("game")
 
     def message(self, message: str):
