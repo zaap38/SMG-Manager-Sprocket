@@ -11,6 +11,7 @@ from kivy.core.text import Label as CoreLabel
 from kivy.core.window import Window
 from kivy.graphics import Color, Ellipse, Line, Rectangle
 from kivy.graphics.texture import Texture
+from kivy.properties import DictProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.checkbox import CheckBox
@@ -29,6 +30,55 @@ from team import IRON
 
 
 PROJECTS_ROOT = Path(__file__).resolve().parents[1] / "projects"
+
+
+class TeamColorSpinner(Spinner):
+    """Color blueprint entries by the team that owns each entry."""
+
+    item_colors = DictProperty({})
+
+    def set_item_colors(self, item_colors):
+        self.item_colors = item_colors
+        self._update_dropdown()
+        self._update_selected_color()
+
+    def _update_dropdown(self, *args):
+        super()._update_dropdown(*args)
+        if self._dropdown is None:
+            return
+        for option in self._dropdown.container.children:
+            self._color_option(option)
+
+    def _color_option(self, option):
+        rgb = self.item_colors.get(option.text)
+        if rgb is None:
+            return
+        normalized = tuple(channel / 255 for channel in rgb)
+        option.background_normal = ""
+        option.background_down = ""
+        option.background_color = (*normalized, 1)
+        luminance = sum(channel * weight for channel, weight in zip(
+            normalized, (0.2126, 0.7152, 0.0722)
+        ))
+        option.color = (0, 0, 0, 1) if luminance > 0.55 else (1, 1, 1, 1)
+
+    def _update_selected_color(self):
+        rgb = self.item_colors.get(self.text)
+        if rgb is None:
+            self.background_normal = ""
+            self.background_color = (0.25, 0.25, 0.25, 1)
+            self.color = (1, 1, 1, 1)
+            return
+        normalized = tuple(channel / 255 for channel in rgb)
+        self.background_normal = ""
+        self.background_color = (*normalized, 1)
+        luminance = sum(channel * weight for channel, weight in zip(
+            normalized, (0.2126, 0.7152, 0.0722)
+        ))
+        self.color = (0, 0, 0, 1) if luminance > 0.55 else (1, 1, 1, 1)
+
+    def on_text(self, *_args):
+        self._update_selected_color()
 
 
 def create_game_from_input(name: str, pdn_map_path: Path) -> Game:
@@ -679,6 +729,7 @@ class ProjectManagementScreen(Screen):
         self.pending_blueprint: Path | None = None
         self._syncing_owner = False
         self._syncing_team = False
+        self._move_inputs = []
 
         root = BoxLayout(orientation="vertical", padding=8, spacing=6)
         self.resource_bar = BoxLayout(
@@ -705,7 +756,7 @@ class ProjectManagementScreen(Screen):
         self.owner_spinner.bind(text=self._owner_changed)
         controls.add_widget(self.owner_spinner)
 
-        controls.add_widget(Label(text="Blueprints and production", size_hint_y=None, height=30))
+        controls.add_widget(Label(text="Deploy tanks", size_hint_y=None, height=30))
         self.team_spinner = Spinner(
             text="Select team", values=(), size_hint_y=None, height=38
         )
@@ -727,7 +778,7 @@ class ProjectManagementScreen(Screen):
         cost_row.add_widget(add_blueprint)
         controls.add_widget(cost_row)
 
-        self.blueprint_spinner = Spinner(
+        self.blueprint_spinner = TeamColorSpinner(
             text="Select blueprint", values=(), size_hint_y=None, height=38
         )
         controls.add_widget(self.blueprint_spinner)
@@ -743,8 +794,33 @@ class ProjectManagementScreen(Screen):
         controls.add_widget(production_row)
 
         controls.add_widget(Label(
-            text="Region tanks: count / move", size_hint_y=None, height=30
+            text="Set region tank count", size_hint_y=None, height=30
         ))
+        region_count_row = BoxLayout(size_hint_y=None, height=36, spacing=4)
+        self.region_blueprint_spinner = TeamColorSpinner(
+            text="Select tank stack", values=(), size_hint_x=1
+        )
+        self.region_blueprint_spinner.bind(text=self._region_stack_changed)
+        self.region_count_input = TextInput(
+            text="", hint_text="Count", input_filter="int", multiline=False,
+            size_hint_x=None, width=52,
+        )
+        self.region_count_input.bind(on_text_validate=self._set_selected_tank_count)
+        set_region_count = Button(text="Set", size_hint_x=None, width=48)
+        set_region_count.bind(on_release=self._set_selected_tank_count)
+        region_count_row.add_widget(self.region_blueprint_spinner)
+        region_count_row.add_widget(self.region_count_input)
+        region_count_row.add_widget(set_region_count)
+        controls.add_widget(region_count_row)
+
+        controls.add_widget(Label(
+            text="Move tanks", size_hint_y=None, height=30
+        ))
+        troop_actions = BoxLayout(size_hint_y=None, height=34, spacing=4)
+        select_all = Button(text="Select all")
+        select_all.bind(on_release=self._select_all_tanks)
+        troop_actions.add_widget(select_all)
+        controls.add_widget(troop_actions)
         troop_scroll = ScrollView(size_hint_y=None, height=126, do_scroll_x=False)
         self.troop_rows = BoxLayout(
             orientation="vertical", spacing=3, size_hint_y=None
@@ -758,6 +834,11 @@ class ProjectManagementScreen(Screen):
             text="Destination region", values=(), size_hint_y=None, height=38
         )
         controls.add_widget(self.destination_spinner)
+        move_selected = Button(
+            text="Move selected tanks", size_hint_y=None, height=38
+        )
+        move_selected.bind(on_release=self._move_selected_tanks)
+        controls.add_widget(move_selected)
 
         save = Button(text="Save project", size_hint_y=None, height=42)
         save.bind(on_release=self._save_project)
@@ -818,6 +899,7 @@ class ProjectManagementScreen(Screen):
             self._syncing_team = False
             self.team_spinner.disabled = True
             self.blueprint_spinner.values = ()
+            self.blueprint_spinner.set_item_colors({})
             self.blueprint_spinner.text = "No blueprints"
             self.iron_label.text = "IRON: 0"
             return
@@ -830,6 +912,10 @@ class ProjectManagementScreen(Screen):
         self.iron_label.text = f"IRON: {team.resources.get(IRON, 0):g}"
         self._refresh_resource_bar()
         blueprint_names = tuple(team.blueprints)
+        team_color = team.color
+        self.blueprint_spinner.set_item_colors({
+            name: team_color for name in blueprint_names
+        })
         self.blueprint_spinner.values = blueprint_names
         if blueprint_names:
             if self.blueprint_spinner.text not in blueprint_names:
@@ -840,49 +926,58 @@ class ProjectManagementScreen(Screen):
 
     def _refresh_region_controls(self):
         self.troop_rows.clear_widgets()
+        self._move_inputs = []
         if self.selected_region is None:
             self.destination_spinner.values = ()
             self.destination_spinner.text = "Destination region"
+            self.region_blueprint_spinner.values = ()
+            self.region_blueprint_spinner.text = "Select tank stack"
+            self.region_count_input.text = ""
             self.troop_rows.add_widget(
                 Label(text="Select a region on the map", size_hint_y=None, height=32)
             )
             return
         region = self.game.world.regions[self.selected_region]
+        stack_labels = tuple(
+            f"{stack.blueprint_name} ({stack.owner})" for stack in region.troops
+        )
+        self._region_stacks_by_label = {
+            f"{stack.blueprint_name} ({stack.owner})": stack for stack in region.troops
+        }
+        self.region_blueprint_spinner.set_item_colors({
+            label: self.game.teams[stack.owner].color
+            for label, stack in self._region_stacks_by_label.items()
+            if stack.owner in self.game.teams
+        })
+        self.region_blueprint_spinner.values = stack_labels
+        if self.region_blueprint_spinner.text not in self._region_stacks_by_label:
+            self.region_blueprint_spinner.text = (
+                stack_labels[0] if stack_labels else "No tank stacks"
+            )
+        self._region_stack_changed(self.region_blueprint_spinner,
+                                   self.region_blueprint_spinner.text)
+        # Stacks deployed in this region stay at the top of the control list.
         for stack in region.troops:
             row = BoxLayout(size_hint_y=None, height=34, spacing=4)
             row.add_widget(Label(
                 text=f"{stack.blueprint_name} ({stack.owner})", halign="left",
                 size_hint_x=1,
             ))
-            count_input = TextInput(
-                text=str(stack.quantity), hint_text="Count", input_filter="int",
-                multiline=False, size_hint_x=None, width=42,
-            )
-            count_input.bind(
-                on_text_validate=lambda field, target=stack:
-                self._set_tank_count(target, field.text)
-            )
             move_input = TextInput(
                 text=str(stack.quantity), hint_text="Move", input_filter="int",
                 multiline=False, size_hint_x=None, width=42,
             )
+            self._move_inputs.append((stack, move_input))
             move_input.bind(
                 on_text_validate=lambda field, target=stack:
                 self._move_tanks(target, field.text)
-            )
-            set_count = Button(text="Set", size_hint_x=None, width=42)
-            set_count.bind(
-                on_release=lambda _button, target=stack, field=count_input:
-                self._set_tank_count(target, field.text)
             )
             move = Button(text="Move", size_hint_x=None, width=48)
             move.bind(
                 on_release=lambda _button, target=stack, field=move_input:
                 self._move_tanks(target, field.text)
             )
-            row.add_widget(count_input)
             row.add_widget(move_input)
-            row.add_widget(set_count)
             row.add_widget(move)
             self.troop_rows.add_widget(row)
         if not region.troops:
@@ -893,6 +988,55 @@ class ProjectManagementScreen(Screen):
                              if name != self.selected_region)
         self.destination_spinner.values = destinations
         self.destination_spinner.text = destinations[0] if destinations else "No destination"
+
+    def _region_stack_changed(self, _spinner, value: str):
+        stack = getattr(self, "_region_stacks_by_label", {}).get(value)
+        self.region_count_input.text = str(stack.quantity) if stack else ""
+
+    def _set_selected_tank_count(self, *_args):
+        label = self.region_blueprint_spinner.text
+        stack = getattr(self, "_region_stacks_by_label", {}).get(label)
+        if stack is None:
+            self.app.message("Select a tank stack in this region first.")
+            return
+        self._set_tank_count(stack, self.region_count_input.text)
+
+    def _select_all_tanks(self, *_args):
+        for stack, field in self._move_inputs:
+            field.text = str(stack.quantity)
+
+    def _move_selected_tanks(self, *_args):
+        if self.selected_region is None:
+            self.app.message("Select a source region on the map first.")
+            return
+        selected = []
+        try:
+            for stack, field in self._move_inputs:
+                quantity = int(field.text)
+                if quantity < 0 or quantity > stack.quantity:
+                    raise ValueError(
+                        f"Move quantity for {stack.blueprint_name} must be between 0 and {stack.quantity}."
+                    )
+                if quantity:
+                    selected.append((stack, quantity))
+            if not selected:
+                raise ValueError("Enter a positive move count for at least one tank stack.")
+            destination = self.destination_spinner.text
+            if destination not in self.game.world.regions:
+                raise ValueError("Choose a destination region.")
+            if destination == self.selected_region:
+                raise ValueError("Choose a different destination region.")
+            for stack, quantity in selected:
+                self.game.world.move_tank_stack(
+                    self.selected_region, destination, stack, quantity
+                )
+            self.game.save()
+        except (ValueError, OSError) as error:
+            self.app.message(str(error))
+            return
+        self._refresh_region_controls()
+        self.map_widget._redraw()
+        self.status.text = f"Moved selected tanks to {destination} | {self.session.status}"
 
     def _set_tank_count(self, stack, count_text: str):
         if self.selected_region is None:
